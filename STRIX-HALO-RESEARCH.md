@@ -4,7 +4,7 @@ Windows 11 first, Linux HIP compatibility required | Radeon 8060S, gfx1151 | 202
 
 **Start with the existing DFlash support and a prompt microbatch sweep.** For the first kernel experiment, test Halo Box's fused Q8_0 and Q6_K decode matvecs. For the first shared-memory experiment, port the graph input ring together with its synchronization safeguards. Rulith's published Muse prefill improvement depends on Q4_K weights. The local target has zero Q4_K tensors.
 
-This is a source review and local hardware and GGUF inspection. All throughput figures below come from the forks. No local inference, build or performance test was run.
+This review covers the two forks, local hardware and GGUF files. The throughput figures below come from the forks. See the [Muse Glimmer baseline](optimization/muse-glimmer-baseline.md) for measurements from the first local Windows HIP build.
 
 ## Evidence and target
 
@@ -124,13 +124,21 @@ cmake -P cmake/strix-halo-rocm.cmake
 
 The [setup script](cmake/strix-halo-rocm.cmake) downloads the [AMD gfx1151 archive](https://nightly.repo.amd.com/rocm/core/tarball/therock-dist-windows-gfx1151-10.4.0a20261225.tar.gz), checks a SHA-256 pinned from the AMD download and extracts it under `.cache/therock`. The archive, SDK and staged runtime together take about 10.3 GB. Both the cache and `build-hip` are ignored by Git. The script stages nine DLLs, both BLAS kernel directories and `.kpack` in `build-hip/bin`. Keep that folder together when moving executables. The AMD graphics driver is still required.
 
-**Local dependency check.** With ROCm removed from the test process's PATH and its HIP and ROCm path variables cleared, the staged runtime reported the Radeon 8060S as gfx1151. `hipblasCreate` succeeded and all nine loaded DLLs resolved to `build-hip/bin`. This verifies runtime initialization. The llama.cpp build and inference checks are still pending.
+**Local dependency check.** With ROCm removed from the test process's PATH and its HIP and ROCm path variables cleared, the staged runtime reported the Radeon 8060S as gfx1151. `hipblasCreate` succeeded and all nine loaded DLLs resolved to `build-hip/bin`. The running Muse Glimmer benchmark also loaded HIP, hipBLAS and rocBLAS from that directory and offloaded all 53 layers.
 
-For a later build, use an x64 Visual Studio developer shell with Ninja. The configure preset runs setup automatically before choosing compilers. The build preset inherits its process-local environment, including the SDK's Clang, HIP paths and device libraries. Neither command changes the machine's PATH.
+Install Visual Studio Build Tools with the x64 C++ workload and Windows SDK, CMake 3.23 or newer, and Ninja. Run the [build script](scripts/build-strix-halo.ps1) from PowerShell. It locates Visual Studio, activates the x64 tools in a child process and runs the configure and build presets. The presets select the cached Clang and HIP libraries without changing the machine's PATH.
+
+```powershell
+.\scripts\build-strix-halo.ps1
+# For an incremental rebuild of just the benchmark and server
+.\scripts\build-strix-halo.ps1 -Targets llama-bench,llama-server -Jobs 8
+```
+
+The default build includes the benchmark, server, CLI, perplexity tool and backend tests. It uses up to eight jobs to leave room for the OS in the 32 GB host partition. The equivalent commands in an x64 Visual Studio developer shell are below.
 
 ```powershell
 cmake --preset windows-gfx1151
-cmake --build --preset windows-gfx1151 --target llama-bench llama-server llama-perplexity test-backend-ops
+cmake --build --preset windows-gfx1151 --parallel 8 --target llama-bench llama-server llama-cli llama-perplexity test-backend-ops
 ```
 
 To upgrade, change the SDK version in the preset and setup script together, pin the new archive hash, check the DLL imports and kernel directories, and start with a fresh build directory. If the extracted SDK is damaged, remove its `.ready-*` marker and rerun setup to re-extract from the verified archive.
@@ -139,7 +147,7 @@ To upgrade, change the SDK version in the preset and setup script together, pin 
 
 Use a clean Release build with `-DGGML_HIP=ON -DGPU_TARGETS=gfx1151 -DGGML_CUDA=OFF -DGGML_VULKAN=OFF`. Keep [HIP graphs and HIP_NO_VMM at their current ON defaults](ggml/CMakeLists.txt). Follow the [Windows HIP build instructions](docs/build.md#hip) with ROCm Clang and Ninja. Check the compiler log for `gfx1151`. Verify the running executable and the paths and versions of HIP, hipBLAS and rocBLAS DLLs. [Rulith found different runtimes](https://github.com/rulith-dev/rulith-inference/blob/4b745dfd5561c013fd9359bc6f1fa624a79342cf/docs/measuring.md#which-hip-runtime-a-build-loads) for otherwise identical builds. For Linux, use the same target and [HIP compiler selection](https://github.com/halo-box/strix-llama.cpp/blob/0d74e79f9a7c06806e15ae029ca9e3b841b21031/.github/workflows/bench-gfx1151.yml#L176-L184). Keep OS and runtime results separate.
 
-PowerShell from the worktree root, assuming a future Ninja build under `build-hip` and a clean environment. The first command measures prompt processing and ordinary token generation separately. Run each microbatch value in a fresh process. Repeat at `-d 30000` after the short tests pass.
+For a follow-up microbatch sweep, run PowerShell from the worktree root after building under `build-hip`. Each invocation measures prompt processing and ordinary token generation separately in a fresh process. Repeat at `-d 30000` after the short tests pass.
 
 ```powershell
 $models = Join-Path $env:USERPROFILE 'Documents\optimization\test-model-files'
