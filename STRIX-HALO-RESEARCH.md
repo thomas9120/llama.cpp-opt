@@ -4,7 +4,7 @@ Windows 11 first, Linux HIP compatibility required | Radeon 8060S, gfx1151 | 202
 
 **Start with the existing DFlash support and a prompt microbatch sweep.** For the first kernel experiment, test Halo Box's fused Q8_0 and Q6_K decode matvecs. For the first shared-memory experiment, port the graph input ring together with its synchronization safeguards. Rulith's published Muse prefill improvement depends on Q4_K weights. The local target has zero Q4_K tensors.
 
-This review covers the two forks, local hardware and GGUF files. The throughput figures below come from the forks. See the [Muse Glimmer baseline](optimization/muse-glimmer-baseline.md), [microbatch sweep](optimization/muse-glimmer-microbatch-sweep.md), and [decode MMVQ tuning](optimization/muse-glimmer-decode-mmvq.md) for measurements from the local Windows HIP build, and [muse-glimmer-1_5-Unsloth-Q6_K_XL.txt](model-settings/muse-glimmer-1_5-Unsloth-Q6_K_XL.txt) for pinned runtime settings.
+This review covers the two forks, local hardware and GGUF files. The throughput figures below come from the forks. See the [Muse Glimmer baseline](optimization/muse-glimmer-baseline.md), [microbatch sweep](optimization/muse-glimmer-microbatch-sweep.md), [decode MMVQ tuning](optimization/muse-glimmer-decode-mmvq.md), and [DFlash2 tuning](optimization/muse-glimmer-dflash.md) for measurements from the local Windows HIP build, and [muse-glimmer-1_5-Unsloth-Q6_K_XL.txt](model-settings/muse-glimmer-1_5-Unsloth-Q6_K_XL.txt) for pinned runtime settings.
 
 ## Evidence and target
 
@@ -171,3 +171,21 @@ $base = @('-m', $model, '-ngl', '99', '-fa', 'on', '-ctk', 'f16', '-ctv', 'f16',
 - Hold power profile, clocks, background load, context depth and runtime constant. Bracket each candidate with two baseline runs and repeat surprising wins. Record cold and warm numbers, spread, peak commit and GPU memory. Compare accepted tokens per second for drafting. An isolated kernel speedup can disappear in the full model.
 - Require backend operation tests for affected shapes, fixed-prompt logits and greedy output, perplexity on the same text, and long-context retrieval across window boundaries. Repeat with graphs enabled and normal asynchronous execution. Recheck Linux HIP before adopting a Windows result. Test vision separately after text is stable.
 - For a later CI pass, retain Windows HIP build and hardware checks, Linux gfx1151 HIP compatibility, scheduler and allocator tests, CPU reference comparisons and Muse text, DFlash and projector smoke tests. Keep unrelated backend jobs out of the target matrix. No CI or general documentation changes are part of this research pass.
+
+## Measured optimization outcomes (Muse Glimmer 1.5 30B, Windows HIP)
+
+All passes were bracketed against controls on the Radeon 8060S (`gfx1151`, TheRock `10.4.0a20261225`) and verified with `test-backend-ops` and 16K 3-needle retrieval. Detailed logs live in `optimization/` and pinned runtime settings in `model-settings/muse-glimmer-1_5-Unsloth-Q6_K_XL.txt`.
+
+- **Accepted**:
+  - `-b 2048 -ub 2048` microbatch sweep (`optimization/muse-glimmer-microbatch-sweep.md`): +14.3% to +16.5% PP 2048 with bit-for-bit greedy parity.
+  - `251a8f65f` (`mmvq.cu`): RDNA3.5 single-token decode `calc_nwarps` (`Q8_0=16`, `Q6_K=8`), +5.4% to +5.6% TG 128 (`8.69-8.79 tok/s`, ~95-96% of isolated shader BW ceiling).
+  - `bbefa098d` (`mmvq.cu`): RDNA3.5 multi-column MMVQ tuning (`Q8_0` up to `n<=8` with `8/4` warps, `Q6_K` `4` warps) + DFlash2 (`cap 15, p_min 0.35 / 0.50`), cutting `M=8` verify latency `144.5 -> 137.4 ms`.
+  - `03c918d82` (`mmq.cu`): Route `Q8_0` above `n=512` to `dequant + hipBLAS` FP16 WMMA on `RDNA3_5`, +9.33% PP 2048 (`d=0`: `547.5 tok/s`), +8.89% PP 2048 (`d=30,000`: `467.0 tok/s`), +8.6% 16K server prefill (`507.1 tok/s`, bit-for-bit greedy match).
+  - `f79639ed1` (`mmq-config-rdna3-5.cuh`, `mmq.cuh`, `mmq-few.cu`): `Q8_0` `J=16` Stream-K for narrow-row projections and `Q6_K` `mmq_few_wmma` range `(9, 16)` (keeping `Q6_K` on `MMVQ` through `n=8`), improving `M=6..16` target verify by +1.5% to +6.8% (`-8.6 ms` at `M=6`, `-5.7 ms` at `M=8`, `-2.1 ms` at `M=16`) and end-to-end 6-prompt DFlash2 to `22.91 tok/s` (`38.51 tok/s` on 16K 3-needle retrieval at `p_min 0.50`, `3/3` needles).
+- **Rejected or deferred after measurement**:
+  - Halo Box `mul_mat_vec_q_fq` fused decode kernel: -3.0% regression on Muse TG 128 (upstream `norm.cu` already fuses `Q8_1` scratch quantization).
+  - Shape-keyed HIP graph cache: neutral (-0.08%) on DFlash2.
+  - `Q6_K` MMQ above `n=256`: -15.3% to -26.0% prefill regression vs `hipBLAS`.
+  - `F32`-output `hipBLAS` F16 GEMM on `RDNA3_5`: stalled in rocBLAS/Tensile.
+  - Rulith `glim_mask_bounds` SWA scan: ~2.3% max ceiling on Muse's default compact 4,096-cell ISWA ring, and wrapped rings collapse contiguous `[KV_min, KV_max]` bounds.
+  - Halo Box 18-file UMA input ring: upstream `#30685` (`fast_async_host_input`) already reduces host-input copy+sync overhead to `0.07%` (`PP 2048 d=0`), `0.18%` (`PP 2048 d=30K`), `0.39%` (`TG 128`), and `1.25%` (`DFlash2`); deferred until upstream `#27311` lands cleanly.

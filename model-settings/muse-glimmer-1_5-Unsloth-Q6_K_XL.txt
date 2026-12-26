@@ -15,16 +15,25 @@
 -np 1
 
 # Notes:
-# - `-ub 2048` (with `-b 2048`) is the verified sweet spot vs default `-ub 512`:
-#   PP 2048 (d=0): 497.4-500.6 tok/s vs 430.4-431.6 tok/s (+15.6% to +16.5%)
-#   PP 2048 (d=30000): 430.2 tok/s vs 376.2 tok/s (+14.3%)
-#   Server 4070-token prompt: 469.7 tok/s vs 414.8 tok/s (+13.2%, TTFT 8.66s vs 9.81s)
-#   PP 512 and TG 128: `-ub 2048` is neutral vs `-ub 512`; greedy tokens matched bit-for-bit (6/6 + 4070-tok prompt).
-#   With RDNA3.5 `calc_nwarps` tuning (`Q8_0=16, Q6_K=8` in `ggml/src/ggml-cuda/mmvq.cu`):
-#   TG 128 (d=0): 8.79 tok/s vs 8.32 tok/s controls (+5.6%); TG 128 (d=30000): 8.55 tok/s vs 8.11 tok/s (+5.4%).
-#   Peak dedicated VRAM: ~27.5-28.3 GiB (+1.3 to +1.4 GiB vs `-ub 512`).
-# - `-b 4096 -ub 4096` adds only +1.3% on PP 4096 (497.3 vs 490.9 tok/s) for +1.78 GiB extra VRAM (29.28 GiB).
+# - `-ub 2048` (with `-b 2048`) paired with RDNA3.5 HIP optimizations (`f79639ed1`: Q8_0 hipBLAS above n=512, MMVQ warp tuning, Q8_0 J=16 stream-k, Q6_K few-row cutoff at n=9):
+#   PP 2048 (d=0): 547.5 tok/s vs 433.7 tok/s baseline (+26.2%)
+#   PP 2048 (d=30000): 467.0 tok/s vs 376.2 tok/s `-ub 512` (+24.1%)
+#   Server 16K 3-needle prompt prefill: 507.1 tok/s ordinary (499.5 tok/s with DFlash2), 3/3 needles found, bit-for-bit greedy match vs pre-hipBLAS control.
+#   TG 128 (d=0): 8.69-8.79 tok/s vs 8.18 tok/s baseline (+6.2% to +7.4%); TG 128 (d=30000): 8.62 tok/s vs 7.99 tok/s (+7.8%).
+#   Peak dedicated VRAM (ordinary): ~26.8-28.5 GiB.
+# - `-b 4096 -ub 4096` adds only +1.3% on PP 4096 for +1.78 GiB extra VRAM.
 # - Keep HIP graphs enabled (default) and HIP_LAUNCH_BLOCKING unset.
-# - Optional speculative decoding (DFlash):
-#   --spec-type draft-dflash --spec-draft-model dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --spec-draft-ngl 99 --spec-draft-n-max 7
-#   Note: DFlash reaches ~23.7 tok/s median (up to 46 tok/s on code), but diverged on 1/6 greedy prompts in baseline testing; keep ordinary decode as the lossless reference until investigated.
+# - Optional speculative decoding (DFlash2, recommended for single-user interactive decode):
+--spec-type draft-dflash
+--spec-draft-model dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf
+--spec-draft-ngl 99
+--spec-draft-n-max 15
+--spec-draft-p-min 0.35
+
+# DFlash2 notes:
+# - `--spec-draft-n-max 15` uses the full trained block_size=16 (up to 65-82 tok/s on code).
+# - `--spec-draft-p-min 0.35` achieved 22.91 tok/s aggregate on the 128-token 6-prompt panel (31.56 s vs 83.63 s ordinary, 2.65x over optimized ordinary / 2.81x over baseline) and 37.68 tok/s on 16K 3-needle retrieval (3/3 needles).
+# - `--spec-draft-p-min 0.50` is a strong alternative for tighter pruning and long context (38.51 tok/s at 16K context with 40/41 draft acceptance and 3/3 needles, 4.53x over ordinary).
+# - Peak dedicated VRAM with DFlash2 enabled: ~30.85 GiB (+4.0 GiB over ordinary).
+# - RDNA3.5 speculative verify tuning (`Q8_0` MMVQ up to n<=8, `Q6_K` MMVQ up to n<=8 / `mmq_few_wmma` n=9..16, `Q8_0` J=16 Stream-K) cuts target verify latency to 125.6 ms (M=6), 133.3 ms (M=8), and 139.9 ms (M=16).
+# - Omit the `--spec-*` lines if you want strictly ordinary decode (~26.8-28.5 GiB VRAM, 8.69-8.79 tok/s at d=0).
