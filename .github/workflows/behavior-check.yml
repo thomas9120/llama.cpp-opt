@@ -49,7 +49,7 @@ env:
 
 jobs:
   ubuntu:
-    runs-on: ubuntu-26.04-arm
+    runs-on: ubuntu-26.04
 
     steps:
       - name: Clone
@@ -80,7 +80,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         with:
-          key: behavior-check-ubuntu-26.04-arm
+          key: behavior-check-ubuntu-26.04-x64
           folder: llama.cpp
           hf_bucket: ggml-org/cache
 
@@ -99,7 +99,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
         with:
-          key: behavior-check-ubuntu-26.04-arm
+          key: behavior-check-ubuntu-26.04-x64
           folder: llama.cpp
           evict-old-files: 1d
           hf_bucket: ggml-org/cache

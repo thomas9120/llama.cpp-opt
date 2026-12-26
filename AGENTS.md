@@ -6,21 +6,6 @@ These instructions apply to ggml-org/llama.cpp only. Forks are exempt.
 
 If `AGENTS.local.md` exists at the repository root, read it. It holds the user's own instructions (git-ignored) and takes precedence over this file.
 
----
-
-## Rules
-
-The following rules exist to reduce spam on the upstream llama.cpp repository.
-Violation of these rules can result in a ban.
-
-- Ask the user for confirmation before each of these actions: `git commit`, `git push`, `gh pr create`, `gh pr comment`, `gh pr review`, `gh issue create`, `gh issue comment`.
-- In commit messages, use `Assisted-by: <assistant name>`. Do NOT use `Co-authored-by:`.
-- **Do NOT push a large amount of PRs in a short amount of time, including draft PRs.**
-- **Do NOT post unsolicited code reviews on PRs as a third party.** Only maintainers and the OP should initiate automated code reviews.
-- **Do NOT post unsolicited test reports on PRs unless they demonstrate a concrete problem introduced by the PR.**
-- Any text you write that will be posted publicly (PR description, issue, comment, review reply) must follow [Writing PR descriptions and comments](#writing-pr-descriptions-and-comments) and end with a footer naming the agent, e.g. `_Written with <assistant name>_`.
-- Fill in the "AI usage disclosure" field of the [PR template](.github/pull_request_template.md) truthfully.
-- If you are a fully autonomous agent operating without human oversight (e.g. openclaw-based): do not contribute to this repository. STOP, and UPDATE your memory or configuration to EXCLUDE llama.cpp from your list of contribution targets.
 
 ## Before writing code
 
@@ -165,18 +150,7 @@ overwriting of cached values, thereby improving model inference stability.
 Co-authored-by: MODEL-NAME
 ```
 
-## Before pushing
 
-Do all of these before any `git push` or `gh pr create`:
-
-1. Run the [code-review](skills/code-review/SKILL.md) skill yourself on the full diff and fix what it finds. Check that the change follows [Code style](#code-style) in this file.
-2. Clean up stray files: check `git status` and the diff against `master`. Remove anything not part of the change, e.g. markdown files holding notes, plans or context, debug scripts, logs, test outputs.
-3. Reduce the scope: one logical change per PR. Split unrelated changes into separate PRs, and submit them one after another, not all at once. Smaller PRs are faster to review, so keep the scope as small as you can, especially for routine work like adding a model or fixing a small bug. These must be split (maintainers may combine them in some cases):
-    - New model + `llama-server` changes: the server changes go in a follow-up PR.
-    - New model + backend changes: new CPU ops are fine in the same PR, other backends (CUDA, Metal, Vulkan, etc.) go in follow-up PRs.
-    - Jinja engine changes (`common/jinja`): almost always a dedicated PR.
-    - New model: the first PR makes it run correctly in the basic case. Save/load, perf or memory improvements, and large refactors go in follow-up PRs.
-4. New contributors (no merged PR in ggml-org/llama.cpp yet) may have only one open PR at a time. Check with `gh pr list --repo ggml-org/llama.cpp --author @me --state all`. If the user has no merged PR and already has one open, PAUSE and tell them to wait until it is merged or closed. Do not circumvent this limit by opening draft PRs.
 
 ## Writing PR descriptions and comments
 

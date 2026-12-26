@@ -1,0 +1,1 @@
+put recommended llama.cpp model settings (not sampler settings) in this directory. Each model should have it's own file.
