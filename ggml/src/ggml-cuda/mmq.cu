@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "mmq-config.cuh"
+#include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
 
@@ -193,6 +194,70 @@ static __global__ void clear_skipped_routes(const int32_t * ids, int64_t stride,
         }
     }
 }
+
+#ifdef GGML_USE_HIP
+// Each block runs one 64-column expert tile of the MXFP4 up projection and writes the capped squared ReLU directly as the down projection's Q8_1 input.
+static __global__ void __launch_bounds__(256) mxfp4_up_pack_routes(
+        const char * __restrict__ weights, const int * __restrict__ input,
+        const ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, block_q8_1_mmq * __restrict__ packed,
+        const int routes, const int nrows_x, const int stride_row_x, const int stride_channel_x, const int nblocks) {
+#if defined(RDNA3_5) && defined(AMD_WMMA_AVAILABLE)
+    const ggml_cuda_mm_id_tile_spec ts = tile_spec[blockIdx.y];
+    const int col_low  = ts.col_low;
+    const int live     = ts.col_high - col_low;
+    if (live <= 0) {
+        return;
+    }
+
+    const int it = blockIdx.x;
+    constexpr int I = 128;
+    const int offset_x = ts.expert * stride_channel_x + it * I * stride_row_x;
+    const int offset_y = col_low * (sizeof(block_q8_1_mmq) / sizeof(int));
+    const int tile_x_i_max = nrows_x - it * I - 1;
+
+    extern __shared__ int scratch[];
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    if (tid < 64) {
+        scratch[tid] = tid;
+    }
+    __syncthreads();
+    float * values = (float *) (scratch + 64);
+
+    mul_mat_q_process_tile<GGML_TYPE_MXFP4, 64, false, false, GGML_PREC_Q8, false, 64>(
+        weights, nullptr, offset_x, input + offset_y, scratch, values, 0, nullptr,
+        nullptr, GGML_GLU_OP_REGLU, 0.0f, nullptr, nullptr,
+        stride_row_x, routes, I, tile_x_i_max, live, 0, nblocks, GGML_TYPE_F32, true, true);
+    __syncthreads();
+
+    // Same D4 scales and byte order as quantize_mmq_q8_1, one wave per row.
+    const int lane = threadIdx.x;
+    for (int j = threadIdx.y; j < live; j += 8) {
+        const float4 v = ((const float4 *) values)[j*32 + lane];
+        float amax = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+#pragma unroll
+        for (int mask = 4; mask; mask >>= 1) {
+            amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, mask, 32));
+        }
+        const float inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+        char4 q;
+        q.x = roundf(v.x * inv);
+        q.y = roundf(v.y * inv);
+        q.z = roundf(v.z * inv);
+        q.w = roundf(v.w * inv);
+        block_q8_1_mmq & block = packed[it * routes + col_low + j];
+        ((char4 *) block.qs)[lane] = q;
+        if (lane % 8 == 0) {
+            block.d4[lane / 8] = amax == 0.0f ? 0.0f : 1.0f / inv;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(weights, input, tile_spec, packed, routes, nrows_x, stride_row_x, stride_channel_x, nblocks);
+#if defined(__HIP_DEVICE_COMPILE__)
+    NO_DEVICE_CODE;
+#endif
+#endif
+}
+#endif
 
 static void ggml_cuda_mul_mat_q_impl(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
@@ -454,7 +519,179 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, fusion, softcap_relu_sqr, routes);
 }
 
+#ifdef GGML_USE_HIP
+static bool ggml_cuda_mxfp4_pair_pack_supported(
+        const ggml_backend_cuda_context & ctx, const ggml_tensor * up, const ggml_tensor * down) {
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+        return false;
+    }
+    const ggml_tensor * w_up   = up->src[0];
+    const ggml_tensor * x_up   = up->src[1];
+    const ggml_tensor * ids    = up->src[2];
+    const ggml_tensor * w_down = down->src[0];
+    const ggml_tensor * x_down = down->src[1];
+    if (!w_up || !x_up || !ids || !w_down || !x_down) {
+        return false;
+    }
+    if (up->op != GGML_OP_MUL_MAT_ID || down->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    if (w_up->type != GGML_TYPE_MXFP4 || w_down->type != GGML_TYPE_MXFP4 ||
+            x_up->type != GGML_TYPE_F32 || x_down->type != GGML_TYPE_F32 ||
+            up->type != GGML_TYPE_F32 || down->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (ids->type != GGML_TYPE_I32 || down->src[2] != ids || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+            ids->nb[0] != ggml_element_size(ids)) {
+        return false;
+    }
+    const int64_t n_used = ids->ne[0];
+    const int64_t n_tokens = ids->ne[1];
+    const int64_t n_experts = w_up->ne[2];
+    if (n_used <= 1 || n_experts != w_down->ne[2] || w_up->ne[3] != 1 || w_down->ne[3] != 1) {
+        return false;
+    }
+    if (x_up->ne[0] != w_up->ne[0] || x_up->ne[1] != 1 || x_up->ne[2] != n_tokens || x_up->ne[3] != 1) {
+        return false;
+    }
+    if (x_down->ne[0] != w_down->ne[0] || x_down->ne[1] != n_used || x_down->ne[2] != n_tokens || x_down->ne[3] != 1) {
+        return false;
+    }
+    if (w_down->ne[0] != w_up->ne[1]) {
+        return false;
+    }
+    if (!ggml_is_contiguous(w_up) || !ggml_is_contiguous(w_down) || !ggml_is_contiguous(x_up) || !ggml_is_contiguous(down)) {
+        return false;
+    }
+    if (ggml_cuda_mmq_needs_fallback(w_up->ne[1]) || ggml_cuda_mmq_needs_fallback(w_down->ne[1])) {
+        return false;
+    }
+    const int64_t mean_rows = (n_tokens * n_used + n_experts - 1) / n_experts;
+    if (mean_rows < 2 || mean_rows > 64) {
+        return false;
+    }
+    const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(GGML_TYPE_MXFP4, 64, false, cc, GGML_PREC_Q8);
+    if (config.type == GGML_TYPE_COUNT || config.I != 128 || config.nthreads != 256) {
+        return false;
+    }
+    if (mmq_get_nbytes_shared(config, cc) > ggml_cuda_info().devices[ctx.device].smpbo) {
+        return false;
+    }
+    if (w_up->ne[0] % ggml_cuda_type_traits<GGML_TYPE_MXFP4>::qk != 0 ||
+            w_down->ne[0] % ggml_cuda_type_traits<GGML_TYPE_MXFP4>::qk != 0) {
+        return false;
+    }
+    return true;
+}
+
+static void ggml_cuda_mxfp4_pair_pack(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_tensor * down) {
+    cudaStream_t stream = ctx.stream();
+    const int id = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[id].cc;
+
+    const ggml_tensor * w_up   = up->src[0];
+    const ggml_tensor * x_up   = up->src[1];
+    const ggml_tensor * ids    = up->src[2];
+    const ggml_tensor * w_down = down->src[0];
+    const ggml_tensor * x_down = down->src[1];
+
+    constexpr int J_best = 64;
+    const int64_t n_used      = ids->ne[0];
+    const int64_t n_tokens    = ids->ne[1];
+    const int64_t n_experts   = w_up->ne[2];
+    const int64_t ne_get_rows = n_tokens * n_used;
+    const int ntj = (int) ggml_cuda_mm_ids_n_tiles(n_experts, ne_get_rows, J_best);
+
+    const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(GGML_TYPE_MXFP4, J_best, false, cc, GGML_PREC_Q8);
+    const int nthreads     = config.nthreads;
+    const int I            = config.I;
+    const int nbytes_shared = (int) mmq_get_nbytes_shared(config, cc);
+    const int nti_up       = (int) (w_up->ne[1] / I);
+
+    const size_t src1_load_chunk_size = (size_t) nthreads * sizeof(int);
+    const size_t src1_q8_1_padding =
+        ((J_best * sizeof(block_q8_1_mmq) + src1_load_chunk_size - 1) / src1_load_chunk_size) * src1_load_chunk_size;
+
+    const int64_t ne10_padded = GGML_PAD(w_up->ne[0], MATRIX_ROW_PADDING);
+    const size_t nbytes_input = (size_t) ne_get_rows * (size_t) (ne10_padded / QK8_1_MMQ) * sizeof(block_q8_1_mmq) + src1_q8_1_padding;
+    const size_t nbytes_hidden = (size_t) nti_up * (size_t) ne_get_rows * sizeof(block_q8_1_mmq) + src1_q8_1_padding;
+    ggml_cuda_pool_alloc<char> input_q8_1(ctx.pool(), nbytes_input);
+    ggml_cuda_pool_alloc<char> hidden(ctx.pool(), nbytes_hidden);
+    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
+
+    mmq_routes routes;
+    routes.width = J_best;
+    routes.rows.alloc(ctx.pool(), ne_get_rows + J_best - 1);
+    routes.tiles.alloc(ctx.pool(), ntj);
+
+    const int si1 = (int) (ids->nb[1] / ggml_element_size(ids));
+    const int64_t nb11 = (int64_t) x_up->nb[1];
+    const int64_t nb12 = (int64_t) x_up->nb[2];
+    GGML_ASSERT(nb12 % nb11 == 0);
+    const int sis1 = (int) (nb12 / nb11);
+    const size_t ts_down = ggml_type_size(down->type);
+    const int64_t down_s1 = (int64_t) (down->nb[1] / ts_down);
+    const int64_t down_s2 = (int64_t) (down->nb[2] / ts_down);
+
+    ggml_cuda_launch_mm_ids_helper(
+        (const int32_t *) ids->data, ids_src1.get(), routes.rows.get(), routes.tiles.get(),
+        (int) n_experts, (int) n_tokens, (int) n_used, (int) x_up->ne[1], J_best, si1, sis1, /*write_inverse =*/ true,
+        down->data, down->ne[0], down_s1, down_s2, down->type, stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    const int64_t stride_token = (int64_t) (x_up->nb[2] / ggml_type_size(x_up->type));
+    quantize_scatter_mmq_q8_1_cuda(x_up->data, x_up->type, ids_src1.get(), input_q8_1.get(), w_up->type,
+        w_up->ne[0], stride_token, ne10_padded, n_tokens, ne_get_rows, (int) n_used, stream);
+    CUDA_CHECK(cudaGetLastError());
+
+    const size_t ts_up = ggml_type_size(w_up->type);
+    const int stride_row_up     = (int) (w_up->nb[1] / ts_up);
+    const int stride_channel_up = (int) (w_up->nb[2] / ts_up);
+    const int nblocks_up        = (int) (w_up->ne[0] / ggml_cuda_type_traits<GGML_TYPE_MXFP4>::qk);
+    const dim3 block_dims(32, nthreads / 32, 1);
+    const dim3 grid_up(nti_up, ntj, 1);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mxfp4_up_pack_routes), nbytes_shared);
+    mxfp4_up_pack_routes<<<grid_up, block_dims, nbytes_shared, stream>>>(
+        (const char *) w_up->data, (const int *) input_q8_1.get(), routes.tiles.get(), (block_q8_1_mmq *) hidden.get(),
+        (int) ne_get_rows, (int) w_up->ne[1], stride_row_up, stride_channel_up, nblocks_up);
+    CUDA_CHECK(cudaGetLastError());
+
+    const size_t ts_down_w = ggml_type_size(w_down->type);
+    const int64_t d_ne00 = w_down->ne[0];
+    const int64_t d_ne01 = w_down->ne[1];
+    const int64_t d_ne02 = w_down->ne[2];
+    const int64_t d_ne03 = w_down->ne[3];
+    const int64_t d_s01  = (int64_t) (w_down->nb[1] / ts_down_w);
+    const int64_t d_s02  = (int64_t) (w_down->nb[2] / ts_down_w);
+    const int64_t d_s03  = (int64_t) (w_down->nb[3] / ts_down_w);
+    const int64_t d_s1   = down_s1;
+    const int64_t d_s2   = down_s2;
+    const int64_t d_s3   = (int64_t) (down->nb[3] / ts_down);
+    const int64_t ne10_down_padded = GGML_PAD(x_down->ne[0], MATRIX_ROW_PADDING);
+    const int64_t d_s12 = x_down->ne[1] * ne10_down_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
+    const int64_t d_s13 = x_down->ne[2] * d_s12;
+    const ggml_cuda_mm_fusion_args_device fusion_device = {};
+    const mmq_args args = {
+        (const char *) w_down->data, w_down->type, (const int *) hidden.get(), routes.rows.get(), routes.tiles.get(),
+        down->data, down->type, nullptr,
+        d_ne00, d_ne01, ne_get_rows, d_s01, ne_get_rows, d_s1,
+        d_ne02, 1, d_s02, d_s12, d_s2,
+        d_ne03, x_down->ne[3], d_s03, d_s13, d_s3,
+        ntj, J_best, fusion_device};
+
+    ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, GGML_PREC_Q8);
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
+
 void ggml_cuda_mxfp4_expert_pair(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_tensor * down) {
+#ifdef GGML_USE_HIP
+    if (ggml_cuda_mxfp4_pair_pack_supported(ctx, up, down)) {
+        ggml_cuda_mxfp4_pair_pack(ctx, up, down);
+        return;
+    }
+#endif
     mmq_routes routes;
     ggml_cuda_mul_mat_q_impl(ctx, up->src[0], up->src[1], up->src[2], up, nullptr, false, routes);
     ggml_cuda_mul_mat_q_impl(ctx, down->src[0], up, down->src[2], down, nullptr, true, routes);

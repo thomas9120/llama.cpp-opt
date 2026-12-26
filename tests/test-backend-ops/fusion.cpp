@@ -4563,6 +4563,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_softcap_mxfp4(129));
     test_cases.emplace_back(new test_softcap_mxfp4(129, true));
     test_cases.emplace_back(new test_mxfp4_routes(64, false, true));
+    test_cases.emplace_back(new test_mxfp4_routes(96, true, true));
     test_cases.emplace_back(new test_mxfp4_routes(129, true, true));
     test_cases.emplace_back(new test_mxfp4_routes(129, false, false));
     test_cases.emplace_back(new test_mxfp4_widths());

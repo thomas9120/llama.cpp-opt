@@ -236,7 +236,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop, const ggml_type type_dst,
-        const bool narrow = false) {
+        const bool narrow = false, const bool relu_sqr = false) {
     static_assert(!(fixup && has_fusion), "the fused gate/up path does not split K");
     static_assert(!(fallback && has_fusion), "the fused gate/up path needs nrows_x % 128 == 0");
 
@@ -247,7 +247,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
                 mul_mat_q_process_tile<type, 16, fallback, fixup, prec_src1, has_fusion, J>(
                     x, x_gate, offset_x, y, ids_dst, dst, offset_dst, tmp_fixup, y_scale, glu_op, glu_limit,
                     x_scale, gate_scale, stride_row_x, ncols_y, stride_col_dst, tile_x_i_max, tile_y_j_sup,
-                    kb0_start, kb0_stop, type_dst);
+                    kb0_start, kb0_stop, type_dst, false, relu_sqr);
                 return;
             }
             if constexpr (J > 32) {
@@ -255,7 +255,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
                     mul_mat_q_process_tile<type, 32, fallback, fixup, prec_src1, has_fusion, J>(
                         x, x_gate, offset_x, y, ids_dst, dst, offset_dst, tmp_fixup, y_scale, glu_op, glu_limit,
                         x_scale, gate_scale, stride_row_x, ncols_y, stride_col_dst, tile_x_i_max, tile_y_j_sup,
-                        kb0_start, kb0_stop, type_dst);
+                        kb0_start, kb0_stop, type_dst, false, relu_sqr);
                     return;
                 }
             }
@@ -264,7 +264,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
                     mul_mat_q_process_tile<type, 48, fallback, fixup, prec_src1, has_fusion, J>(
                         x, x_gate, offset_x, y, ids_dst, dst, offset_dst, tmp_fixup, y_scale, glu_op, glu_limit,
                         x_scale, gate_scale, stride_row_x, ncols_y, stride_col_dst, tile_x_i_max, tile_y_j_sup,
-                        kb0_start, kb0_stop, type_dst);
+                        kb0_start, kb0_stop, type_dst, false, relu_sqr);
                     return;
                 }
             }
@@ -273,7 +273,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
                     mul_mat_q_process_tile<type, 64, fallback, fixup, prec_src1, has_fusion, J>(
                         x, x_gate, offset_x, y, ids_dst, dst, offset_dst, tmp_fixup, y_scale, glu_op, glu_limit,
                         x_scale, gate_scale, stride_row_x, ncols_y, stride_col_dst, tile_x_i_max, tile_y_j_sup,
-                        kb0_start, kb0_stop, type_dst);
+                        kb0_start, kb0_stop, type_dst, false, relu_sqr);
                     return;
                 }
             }
@@ -352,6 +352,19 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
     }
+
+#if defined(RDNA3_5) && defined(AMD_WMMA_AVAILABLE)
+    if constexpr (type == GGML_TYPE_MXFP4 && !fixup && prec_src1 == GGML_PREC_Q8 && !has_fusion) {
+        if (relu_sqr) {
+            constexpr int nsum = J*I / (nwarps*warp_size);
+#pragma unroll
+            for (int i = 0; i < nsum; ++i) {
+                const float positive = fmaxf(tanhf(sum[i] * (1.0f/16.0f)) * 16.0f, 0.0f);
+                sum[i] = positive * positive;
+            }
+        }
+    }
+#endif
 
     if (fixup) {
         ggml_cuda_mmq_write_back<type, J, fallback, prec_src1, has_fusion, GGML_TYPE_F32>(
