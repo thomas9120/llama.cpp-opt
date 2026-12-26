@@ -380,6 +380,27 @@ struct test_softcap : public test_case {
     }
 };
 
+struct test_softcap_mxfp4 : public test_softcap {
+    const bool skip;
+
+    test_softcap_mxfp4(int64_t tokens, bool skip = false) : test_softcap(GGML_TYPE_F32, {512, 10, tokens, 1}, 16.0f, true), skip(skip) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SOFTCAP_MXFP4"; }
+    std::string vars() override { return VARS_TO_STR5(type, ne, softcap, relu_sqr, skip); }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, ne[0], 128, ne[1]);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, ne[1], ne[2]);
+        ggml_set_name(ids, "ids");
+        return ggml_mul_mat_id(ctx, w, test_softcap::build_graph(ctx), ids);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, ne[1], skip);
+    }
+};
+
 // GGML_OP_NORM + GGML_OP_MUL + GGML_OP_ADD
 struct test_norm_mul_add : public test_case {
     const ggml_type type;
@@ -4474,6 +4495,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {10, 10, 10, 10}, 50.0f));
     test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {4096, 10, 1, 1}, 16.0f, true));
     test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {4096, 10, 129, 1}, 16.0f, true));
+    test_cases.emplace_back(new test_softcap_mxfp4(63));
+    test_cases.emplace_back(new test_softcap_mxfp4(64));
+    test_cases.emplace_back(new test_softcap_mxfp4(129));
+    test_cases.emplace_back(new test_softcap_mxfp4(129, true));
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
         for (uint32_t n : { 64, 1025 }) {
