@@ -175,9 +175,28 @@ static int ggml_cuda_mmq_get_J_best(
     return J_best;
 }
 
-void ggml_cuda_mul_mat_q(
+struct mmq_routes {
+    ggml_cuda_pool_alloc<int32_t> rows;
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles;
+    int width = 0;
+};
+
+static __global__ void clear_skipped_routes(const int32_t * ids, int64_t stride, float * dst, int64_t nrows, int used) {
+    const int64_t token = blockIdx.x;
+    for (int slot = 0; slot < used; ++slot) {
+        if (ids[token*stride + slot] >= 0) {
+            continue;
+        }
+        float * row = dst + (token*used + slot)*nrows;
+        for (int64_t i = threadIdx.x; i < nrows; i += blockDim.x) {
+            row[i] = 0.0f;
+        }
+    }
+}
+
+static void ggml_cuda_mul_mat_q_impl(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-        const ggml_cuda_mm_fusion_args_host * fusion) {
+        const ggml_cuda_mm_fusion_args_host * fusion, bool softcap_relu_sqr, mmq_routes & routes) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -336,23 +355,31 @@ void ggml_cuda_mul_mat_q(
     const int64_t ne_get_rows = ne12 * n_expert_used;
     GGML_ASSERT(ne1 == n_expert_used);
 
-    ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
-    ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows + J_best-1); // Needs to be padded for unconditional memory access.
-
     const int ntj = ggml_cuda_mm_ids_n_tiles(ne02, ne_get_rows, J_best);
-    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
+    const bool reuse = routes.width != 0;
+    ggml_cuda_pool_alloc<int32_t> ids_src1;
 
     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
     const bool dedup_bcast = ne11 == 1 && n_expert_used > 1;
 
-    {
+    if (!reuse) {
+        routes.width = J_best;
+        routes.rows.alloc(ctx.pool(), ne_get_rows + J_best-1); // Padded for unconditional reads.
+        routes.tiles.alloc(ctx.pool(), ntj);
+        ids_src1.alloc(ctx.pool(), ne_get_rows);
         GGML_ASSERT(ids->nb[0] == ggml_element_size(ids));
         const int si1  = ids->nb[1] / ggml_element_size(ids);
         const int sis1 = nb12 / nb11;
 
-        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
+        ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), routes.rows.get(), routes.tiles.get(),
             ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream);
+        CUDA_CHECK(cudaGetLastError());
+    } else {
+        GGML_ASSERT(routes.width == J_best && !dedup_bcast && softcap_relu_sqr);
+        // The first sort cleared skipped rows of the up projection only.
+        clear_skipped_routes<<<ne12, 32, 0, stream>>>(
+            (const int32_t *) ids->data, ids->nb[1]/sizeof(int32_t), (float *) dst_d, ne0, n_expert_used);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -386,8 +413,9 @@ void ggml_cuda_mul_mat_q(
             quantize_scatter_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne10,
                                     /*stride_token=*/s12, ne10_padded, ne12, ne11_flat, n_expert_used, stream);
         } else {
-            quantize_mmq_q8_1_cuda(src1->data, src1->type, ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
-                                   ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream);
+            // A contiguous up output uses the same slot numbers as the down input.
+            quantize_mmq_q8_1_cuda(src1->data, src1->type, reuse ? routes.rows.get() : ids_src1.get(), src1_q8_1.get(), src0->type, ne10, s11, s12, s13,
+                                   ne10_padded, ne11_flat, ne12_flat, ne13_flat, stream, softcap_relu_sqr);
         }
         CUDA_CHECK(cudaGetLastError());
     }
@@ -399,7 +427,7 @@ void ggml_cuda_mul_mat_q(
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     const mmq_args args = {
-        src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d, dst->type,
+        src0_d, src0->type, (const int *) src1_q8_1.get(), routes.rows.get(), routes.tiles.get(), dst_d, dst->type,
         src1_scale.ptr,
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,
@@ -407,6 +435,19 @@ void ggml_cuda_mul_mat_q(
         ntj, J_best, fusion_device};
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+}
+
+void ggml_cuda_mul_mat_q(
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion, bool softcap_relu_sqr) {
+    mmq_routes routes;
+    ggml_cuda_mul_mat_q_impl(ctx, src0, src1, ids, dst, fusion, softcap_relu_sqr, routes);
+}
+
+void ggml_cuda_mxfp4_expert_pair(ggml_backend_cuda_context & ctx, ggml_tensor * up, ggml_tensor * down) {
+    mmq_routes routes;
+    ggml_cuda_mul_mat_q_impl(ctx, up->src[0], up->src[1], up->src[2], up, nullptr, false, routes);
+    ggml_cuda_mul_mat_q_impl(ctx, down->src[0], up, down->src[2], down, nullptr, true, routes);
 }
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts) {

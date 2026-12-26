@@ -2172,6 +2172,44 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
     return n - 1;
 }
 
+static int ggml_cuda_match_softcap(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+#ifdef GGML_USE_HIP
+    const ggml_tensor * node = cgraph->nodes[i];
+#else
+    GGML_UNUSED(cuda_ctx);
+#endif
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
+#ifdef GGML_USE_HIP
+        const int last = i + 4;
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        if (GGML_CUDA_CC_IS_RDNA3_5(cc) &&
+                ggml_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR }) &&
+                ggml_get_unary_op(cgraph->nodes[i + 3]) == GGML_UNARY_OP_RELU &&
+                cgraph->nodes[last]->type == GGML_TYPE_F32 && ggml_is_contiguous(cgraph->nodes[last]) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 5, &last, 1,
+                    cgraph->nodes[last]->data == node->src[0]->data ? node->src[0] : nullptr, /*check_inputs =*/ true)) {
+            // Pack the activated expert rows directly into the down projection's Q8_1 input.
+            const int next = last + 1;
+            if (node->ne[1] > 1 && node->ne[2] >= 64 &&
+                    ggml_get_op_params_f32(node, 0) == 1.0f/16.0f && ggml_get_op_params_f32(cgraph->nodes[i + 2], 0) == 16.0f &&
+                    ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR, GGML_OP_MUL_MAT_ID }, { next })) {
+                ggml_tensor * down = cgraph->nodes[next];
+                const ggml_tensor * w = down->src[0];
+                if (down->src[1] == cgraph->nodes[last] && w->type == GGML_TYPE_MXFP4 && down->type == GGML_TYPE_F32 &&
+                        !ggml_get_src_scale(down, 0) && !ggml_get_src_scale(down, 1) &&
+                        ggml_cuda_should_use_mmq(w->type, cc, node->ne[2], w->ne[2]) &&
+                        ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, &next, 1, nullptr, /*check_inputs =*/ true)) {
+                    return 6;
+                }
+            }
+            return 5;
+        }
+#endif
+        return 3;
+    }
+    return 0;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2755,9 +2793,33 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
-    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
-        ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
-        return 2;
+#ifdef GGML_USE_HIP
+    if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]->type == GGML_TYPE_MXFP4 &&
+            node->ne[2] >= 64 && node->src[1]->ne[1] == 1 &&
+            !ggml_get_src_scale(node, 0) && !ggml_get_src_scale(node, 1) &&
+            cuda_ctx->stream_context().concurrent_events.empty() && i + 6 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_SCALE && cgraph->nodes[i + 1]->src[0] == node &&
+            ggml_cuda_match_softcap(cuda_ctx, cgraph, i + 1) == 6) {
+        ggml_tensor * down = cgraph->nodes[i + 6];
+        // The same expert count and row alignment select the same MMQ tile width.
+        if (node->src[2] == down->src[2] && node->src[0]->ne[2] == down->src[0]->ne[2] &&
+                ggml_cuda_mmq_needs_fallback(node->ne[0]) == ggml_cuda_mmq_needs_fallback(down->ne[0]) &&
+                ggml_is_contiguous(down) && !ggml_cuda_tensors_overlap(node, down)) {
+            ggml_cuda_mxfp4_expert_pair(*cuda_ctx, node, down);
+            return 6;
+        }
+    }
+#endif
+
+    if (node->op == GGML_OP_SCALE) {
+        const int count = ggml_cuda_match_softcap(cuda_ctx, cgraph, i);
+        if (count == 6) {
+            ggml_tensor * down = cgraph->nodes[i + 5];
+            ggml_cuda_mul_mat_q(*cuda_ctx, down->src[0], node->src[0], down->src[2], down, nullptr, true);
+        } else if (count) {
+            ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node, count == 5 ? cgraph->nodes[i + 4] : nullptr);
+        }
+        return count ? count - 1 : 0;
     }
 
     return 0;

@@ -1,0 +1,20 @@
+# Mistral 5 Nano Preview (Unsloth NemoChonk UD-Q4_K_XL), Windows HIP gfx1151
+# Load the first of the two main shards. See optimization/mistral-5-nano-rulith.md.
+-ngl 99
+-fa on
+-ctk f16
+-ctv f16
+-t 8
+-tb 8
+-b 2048
+-ub 2048
+-c 32768
+-np 1
+--cache-ram 0
+
+# Optional MTP for speed. Greedy output differed on 3/6 prompts.
+# Resolve the draft path relative to the model directory.
+# --spec-type draft-mtp
+# --spec-draft-model mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
+# --spec-draft-ngl 99
+# --spec-draft-n-max 2

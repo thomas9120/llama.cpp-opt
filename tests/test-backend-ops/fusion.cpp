@@ -346,6 +346,7 @@ struct test_softcap : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
     float softcap;
+    bool relu_sqr;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -355,13 +356,13 @@ struct test_softcap : public test_case {
     bool run_whole_graph() override { return true; }
 
     std::string vars() override {
-        return VARS_TO_STR3(type, ne, softcap);
+        return VARS_TO_STR4(type, ne, softcap, relu_sqr);
     }
 
     test_softcap(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne = {10, 10, 10, 10},
-            float softcap = 30.0f)
-        : type(type), ne(ne), softcap(softcap) {}
+            float softcap = 30.0f, bool relu_sqr = false)
+        : type(type), ne(ne), softcap(softcap), relu_sqr(relu_sqr) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
@@ -370,9 +371,59 @@ struct test_softcap : public test_case {
         ggml_set_name(a, "a");
 
         ggml_tensor * out = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, a, 1.0f / softcap)), softcap);
+        if (relu_sqr) {
+            out = ggml_sqr(ctx, ggml_relu(ctx, out));
+        }
         ggml_set_name(out, "out");
 
         return out;
+    }
+};
+
+struct test_softcap_mxfp4 : public test_softcap {
+    const bool skip;
+
+    test_softcap_mxfp4(int64_t tokens, bool skip = false) : test_softcap(GGML_TYPE_F32, {512, 10, tokens, 1}, 16.0f, true), skip(skip) {}
+
+    std::string op_desc(ggml_tensor *) override { return "SOFTCAP_MXFP4"; }
+    std::string vars() override { return VARS_TO_STR5(type, ne, softcap, relu_sqr, skip); }
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, ne[0], 128, ne[1]);
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, ne[1], ne[2]);
+        ggml_set_name(ids, "ids");
+        return ggml_mul_mat_id(ctx, w, test_softcap::build_graph(ctx), ids);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, ne[1], skip);
+    }
+};
+
+struct test_mxfp4_routes : public test_softcap_mxfp4 {
+    const bool same_ids;
+    static constexpr int n_mats = 16;
+
+    test_mxfp4_routes(int64_t tokens, bool skip, bool same_ids) : test_softcap_mxfp4(tokens, skip), same_ids(same_ids) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MXFP4_ROUTES"; }
+    std::string vars() override { return VARS_TO_STR3(ne, skip, same_ids); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, ne[2]);
+        ids = ggml_view_2d(ctx, ids, ne[1], ne[2], ids->nb[1], 0);
+        auto * up = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, 128, ne[0], n_mats);
+        auto * down = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, ne[0], 128, n_mats);
+        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 1, ne[2]);
+        x = ggml_mul_mat_id(ctx, up, x, ids);
+        x = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f/softcap)), softcap);
+        x = ggml_sqr(ctx, ggml_relu(ctx, x));
+        return ggml_mul_mat_id(ctx, down, x, same_ids ? ids : ggml_dup_tensor(ctx, ids));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats, skip);
     }
 };
 
@@ -4468,6 +4519,15 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     } // view test
     test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {10, 10, 10, 10}, 50.0f));
+    test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {4096, 10, 1, 1}, 16.0f, true));
+    test_cases.emplace_back(new test_softcap(GGML_TYPE_F32, {4096, 10, 129, 1}, 16.0f, true));
+    test_cases.emplace_back(new test_softcap_mxfp4(63));
+    test_cases.emplace_back(new test_softcap_mxfp4(64));
+    test_cases.emplace_back(new test_softcap_mxfp4(129));
+    test_cases.emplace_back(new test_softcap_mxfp4(129, true));
+    test_cases.emplace_back(new test_mxfp4_routes(64, false, true));
+    test_cases.emplace_back(new test_mxfp4_routes(129, true, true));
+    test_cases.emplace_back(new test_mxfp4_routes(129, false, false));
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
         for (uint32_t n : { 64, 1025 }) {
