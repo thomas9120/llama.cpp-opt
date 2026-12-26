@@ -2756,6 +2756,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
+#ifdef GGML_USE_HIP
+        const int last = i + 4;
+        if (GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+                ggml_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR }) &&
+                ggml_get_unary_op(cgraph->nodes[i + 3]) == GGML_UNARY_OP_RELU &&
+                cgraph->nodes[last]->type == GGML_TYPE_F32 && ggml_is_contiguous(cgraph->nodes[last]) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 5, &last, 1,
+                    cgraph->nodes[last]->data == node->src[0]->data ? node->src[0] : nullptr, /*check_inputs =*/ true)) {
+            ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node, cgraph->nodes[last]);
+            return 4;
+        }
+#endif
         ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
         return 2;
     }
