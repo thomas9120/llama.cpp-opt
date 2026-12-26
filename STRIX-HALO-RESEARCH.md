@@ -4,7 +4,7 @@ Windows 11 first, Linux HIP compatibility required | Radeon 8060S, gfx1151 | 202
 
 **Start with the existing DFlash support and a prompt microbatch sweep.** For the first kernel experiment, test Halo Box's fused Q8_0 and Q6_K decode matvecs. For the first shared-memory experiment, port the graph input ring together with its synchronization safeguards. Rulith's published Muse prefill improvement depends on Q4_K weights. The local target has zero Q4_K tensors.
 
-This review covers the two forks, local hardware and GGUF files. The throughput figures below come from the forks. See the [Muse Glimmer baseline](optimization/muse-glimmer-baseline.md) for measurements from the first local Windows HIP build.
+This review covers the two forks, local hardware and GGUF files. The throughput figures below come from the forks. See the [Muse Glimmer baseline](optimization/muse-glimmer-baseline.md) and [microbatch sweep](optimization/muse-glimmer-microbatch-sweep.md) for measurements from the local Windows HIP build, and [muse-glimmer-1_5-Unsloth-Q6_K_XL.txt](model-settings/muse-glimmer-1_5-Unsloth-Q6_K_XL.txt) for pinned runtime settings.
 
 ## Evidence and target
 
@@ -122,7 +122,7 @@ To prepare dependencies only, run this from the worktree root with CMake 3.23 or
 cmake -P cmake/strix-halo-rocm.cmake
 ```
 
-The [setup script](cmake/strix-halo-rocm.cmake) downloads the [AMD gfx1151 archive](https://nightly.repo.amd.com/rocm/core/tarball/therock-dist-windows-gfx1151-10.4.0a20261225.tar.gz), checks a SHA-256 pinned from the AMD download and extracts it under `.cache/therock`. The archive, SDK and staged runtime together take about 10.3 GB. Both the cache and `build-hip` are ignored by Git. The script stages nine DLLs, both BLAS kernel directories and `.kpack` in `build-hip/bin`. Keep that folder together when moving executables. The AMD graphics driver is still required.
+The [setup script](cmake/strix-halo-rocm.cmake) downloads the [AMD gfx1151 archive](https://nightly.repo.amd.com/rocm/core/tarball/therock-dist-windows-gfx1151-10.4.0a20261225.tar.gz), checks a SHA-256 pinned from the AMD download and extracts it under `.cache/therock`. The archive, SDK and staged runtime together take about 10.3 GB. Both the cache and `build-hip` are ignored by Git. The script stages nine DLLs, both BLAS kernel directories and `.kpack` in `build-hip/bin`. If OpenSSL 3.x is installed (via `OPENSSL_ROOT_DIR`, `%LOCALAPPDATA%\Programs\OpenSSL-Win64`, or `C:\Program Files\OpenSSL-Win64`), it also points CMake at `lib/VC/x64/MD` for Clang MSVC-ABI linking and stages `libssl-3-x64.dll` and `libcrypto-3-x64.dll` into `build-hip/bin`. Keep that folder together when moving executables. The AMD graphics driver is still required.
 
 **Local dependency check.** With ROCm removed from the test process's PATH and its HIP and ROCm path variables cleared, the staged runtime reported the Radeon 8060S as gfx1151. `hipblasCreate` succeeded and all nine loaded DLLs resolved to `build-hip/bin`. The running Muse Glimmer benchmark also loaded HIP, hipBLAS and rocBLAS from that directory and offloaded all 53 layers.
 
