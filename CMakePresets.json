@@ -75,6 +75,32 @@
     { "name": "arm64-apple-clang-release", "inherits": [ "base", "arm64-apple-clang", "reldbg" ] },
     { "name": "arm64-apple-clang+static-release", "inherits": [ "base", "arm64-apple-clang",  "reldbg", "static" ] },
 
+    {
+        "name": "windows-gfx1151",
+        "inherits": [ "base", "release" ],
+        "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" },
+        "binaryDir": "${sourceDir}/build-hip",
+        "environment": {
+            "ROCM_PATH": "${sourceDir}/.cache/therock/10.4.0a20261225",
+            "HIP_PATH": "$env{ROCM_PATH}",
+            "HIP_PLATFORM": "amd",
+            "LLVM_PATH": "$env{ROCM_PATH}/lib/llvm",
+            "HIP_DEVICE_LIB_PATH": "$env{LLVM_PATH}/amdgcn/bitcode",
+            "PATH": "$env{LLVM_PATH}/bin;$env{ROCM_PATH}/bin;$penv{PATH}"
+        },
+        "cacheVariables": {
+            "CMAKE_PROJECT_llama.cpp_INCLUDE_BEFORE": "${sourceDir}/cmake/strix-halo-rocm.cmake",
+            "CMAKE_PREFIX_PATH": "$env{ROCM_PATH}",
+            "CMAKE_C_COMPILER": "$env{LLVM_PATH}/bin/clang.exe",
+            "CMAKE_CXX_COMPILER": "$env{LLVM_PATH}/bin/clang++.exe",
+            "GPU_TARGETS": "gfx1151",
+            "GGML_HIP": "ON",
+            "GGML_CUDA": "OFF",
+            "GGML_VULKAN": "OFF",
+            "GGML_OPENMP": "OFF",
+            "BUILD_SHARED_LIBS": "ON"
+        }
+    },
     { "name": "x64-windows-llvm-debug", "inherits": [ "base", "x64-windows-llvm", "debug" ] },
     { "name": "x64-windows-llvm-release", "inherits": [ "base", "x64-windows-llvm", "release" ] },
     { "name": "x64-windows-llvm-reldbg", "inherits": [ "base", "x64-windows-llvm", "reldbg" ] },
@@ -91,5 +117,8 @@
 
     { "name": "x64-windows-vulkan-debug", "inherits": [ "base", "vulkan", "debug" ] },
     { "name": "x64-windows-vulkan-release", "inherits": [ "base", "vulkan", "release" ] }
+  ],
+  "buildPresets": [
+    { "name": "windows-gfx1151", "configurePreset": "windows-gfx1151" }
   ]
 }
