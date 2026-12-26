@@ -1,0 +1,106 @@
+name: CI (HIP, windows)
+
+on:
+  workflow_dispatch: # allows manual triggering
+  push:
+    branches:
+      - master
+    paths: [
+      '.github/workflows/build-hip-windows.yml',
+      'CMakePresets.json',
+      'cmake/**',
+      'scripts/build-strix-halo.ps1',
+      '**/CMakeLists.txt',
+      '**/*.cmake',
+      '**/*.h',
+      '**/*.hpp',
+      '**/*.c',
+      '**/*.cpp',
+      '**/*.cu',
+      '**/*.cuh'
+    ]
+
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths: [
+      '.github/workflows/build-hip-windows.yml',
+      'CMakePresets.json',
+      'cmake/**',
+      'scripts/build-strix-halo.ps1',
+      '**/CMakeLists.txt',
+      '**/*.cmake',
+      '**/*.h',
+      '**/*.hpp',
+      '**/*.c',
+      '**/*.cpp',
+      '**/*.cu',
+      '**/*.cuh'
+    ]
+
+cache-mode: none
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  GGML_NLOOP: 3
+  GGML_N_THREADS: 1
+  LLAMA_ARG_LOG_COLORS: 1
+  LLAMA_ARG_LOG_PREFIX: 1
+  LLAMA_ARG_LOG_TIMESTAMPS: 1
+
+jobs:
+  hip:
+    name: windows-hip (gfx1151)
+    runs-on: windows-2025
+    timeout-minutes: 120
+
+    permissions:
+      actions: write
+      contents: read
+
+    steps:
+      - name: Clone
+        id: checkout
+        uses: actions/checkout@v6
+
+      - name: ccache
+        uses: ggml-org/ccache-action@v1.2.28
+        with:
+          variant: ccache
+          key: hip-windows-2025-gfx1151
+          evict-old-files: 1d
+          max-size: "1G"
+
+      - name: Tune ccache for ROCm
+        run: |
+          ccache --set-config=depend_mode=true
+
+      - name: Build Strix Halo HIP targets
+        run: |
+          .\scripts\build-strix-halo.ps1 -Jobs 4
+
+      - name: Verify HIP backend was built
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($f in @("build-hip\bin\llama-bench.exe", "build-hip\bin\llama-server.exe", "build-hip\bin\llama-cli.exe")) {
+              if (-not (Test-Path $f)) { throw "Missing expected binary: $f" }
+          }
+          $hipDll = Get-ChildItem -Path build-hip\bin -Filter "*ggml-hip*.dll" -ErrorAction SilentlyContinue
+          if (-not $hipDll) {
+              throw "ggml-hip*.dll was NOT produced in build-hip\bin"
+          }
+          $hipDll | Format-Table FullName, Length -AutoSize
+
+      - name: ccache-clear
+        uses: ./.github/actions/ccache-clear
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          key: hip-windows-2025-gfx1151
+          older: 5m
+          min: 1
+          dry-run: ${{ github.event_name != 'push' || github.ref != 'refs/heads/master' }}
