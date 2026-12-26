@@ -401,6 +401,32 @@ struct test_softcap_mxfp4 : public test_softcap {
     }
 };
 
+struct test_mxfp4_routes : public test_softcap_mxfp4 {
+    const bool same_ids;
+    static constexpr int n_mats = 16;
+
+    test_mxfp4_routes(int64_t tokens, bool skip, bool same_ids) : test_softcap_mxfp4(tokens, skip), same_ids(same_ids) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MXFP4_ROUTES"; }
+    std::string vars() override { return VARS_TO_STR3(ne, skip, same_ids); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        auto * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, ne[2]);
+        ids = ggml_view_2d(ctx, ids, ne[1], ne[2], ids->nb[1], 0);
+        auto * up = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, 128, ne[0], n_mats);
+        auto * down = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, ne[0], 128, n_mats);
+        auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 1, ne[2]);
+        x = ggml_mul_mat_id(ctx, up, x, ids);
+        x = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f/softcap)), softcap);
+        x = ggml_sqr(ctx, ggml_relu(ctx, x));
+        return ggml_mul_mat_id(ctx, down, x, same_ids ? ids : ggml_dup_tensor(ctx, ids));
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats, skip);
+    }
+};
+
 // GGML_OP_NORM + GGML_OP_MUL + GGML_OP_ADD
 struct test_norm_mul_add : public test_case {
     const ggml_type type;
@@ -4499,6 +4525,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_softcap_mxfp4(64));
     test_cases.emplace_back(new test_softcap_mxfp4(129));
     test_cases.emplace_back(new test_softcap_mxfp4(129, true));
+    test_cases.emplace_back(new test_mxfp4_routes(64, false, true));
+    test_cases.emplace_back(new test_mxfp4_routes(129, true, true));
+    test_cases.emplace_back(new test_mxfp4_routes(129, false, false));
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
         for (uint32_t n : { 64, 1025 }) {
