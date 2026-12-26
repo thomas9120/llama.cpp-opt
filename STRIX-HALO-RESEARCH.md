@@ -4,7 +4,7 @@ Windows 11 first, Linux HIP compatibility required | Radeon 8060S, gfx1151 | 202
 
 **Start with the existing DFlash support and a prompt microbatch sweep.** For the first kernel experiment, test Halo Box's fused Q8_0 and Q6_K decode matvecs. For the first shared-memory experiment, port the graph input ring together with its synchronization safeguards. Rulith's published Muse prefill improvement depends on Q4_K weights. The local target has zero Q4_K tensors.
 
-This review covers the two forks, local hardware and GGUF files. The throughput figures below come from the forks. See the [Muse Glimmer baseline](optimization/muse-glimmer-baseline.md) and [microbatch sweep](optimization/muse-glimmer-microbatch-sweep.md) for measurements from the local Windows HIP build, and [muse-glimmer-1_5-Unsloth-Q6_K_XL.txt](model-settings/muse-glimmer-1_5-Unsloth-Q6_K_XL.txt) for pinned runtime settings.
+This review covers the two forks, local hardware and GGUF files. The throughput figures below come from the forks. See the [Muse Glimmer baseline](optimization/muse-glimmer-baseline.md), [microbatch sweep](optimization/muse-glimmer-microbatch-sweep.md), and [decode MMVQ tuning](optimization/muse-glimmer-decode-mmvq.md) for measurements from the local Windows HIP build, and [muse-glimmer-1_5-Unsloth-Q6_K_XL.txt](model-settings/muse-glimmer-1_5-Unsloth-Q6_K_XL.txt) for pinned runtime settings.
 
 ## Evidence and target
 

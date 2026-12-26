@@ -601,6 +601,19 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
         }
         return 1;
     }
+    if (table_id == MMVQ_PARAMETERS_RDNA3_5) {
+        if (ncols_dst == 1) {
+            switch (type) { // tuned on Radeon 8060S (gfx1151)
+                case GGML_TYPE_Q8_0:
+                    return 16;
+                case GGML_TYPE_Q6_K:
+                    return 8;
+                default:
+                    return 1;
+            }
+        }
+        return 1;
+    }
     if (table_id == MMVQ_PARAMETERS_RDNA1) {
         switch (ncols_dst) {
             case 1:

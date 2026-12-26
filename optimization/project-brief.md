@@ -15,3 +15,15 @@ Secondary objective will be to clean up the documentation (agents.md, other md f
 
 
 This system - Windows 11 - AMD AI Max 395+ with 128gb unified memory - 96gb allocated to VRAM the rest to RAM.
+
+
+
+
+
+
+Future target models
+
+Mistral 5 Nano Preview mxfp4
+
+Qwen4-35b a3b - Unsloth Q6
+
