@@ -4,7 +4,7 @@ The goal of this fork of llama.cpp is optimization for AMD's Strix Halo platform
 Similar forks to gather optimizations specific to unified memory systems like GFX1151 - Strix Halo. Write optimization findings to a new md file in the llama.cpp fork's directory. 
 
 
-https://github.com/rulith-dev/llama.cpp  --
+https://github.com/rulith-dev/rulith-inference  --
 https://github.com/gufo-org/gufo -  not llama.cpp but uses some similar architecture - this is a strix halo focused inference engine (mistral 5 nano decode ~55 tok/s, prefill 1500-1900 tok/s)
 https://github.com/halo-box/strix-llama.cpp -- primarily linux targeted but still compatible with windows.
 Current target model is Mistral 5 Nano  - model files is in "C:\Users\pegas\Documents\Llama\LLama-GUI\models\unsloth_NemoChonk-Nano-95B-A7B-Preview-GGUF"
