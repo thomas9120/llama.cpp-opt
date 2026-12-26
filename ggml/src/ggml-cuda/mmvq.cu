@@ -417,8 +417,6 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     }
     if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
         switch (type) { // tuned on Radeon 8060S (gfx1151)
-            case GGML_TYPE_Q8_0:
-                return ne11 <= 6;
             default:
                 return ne11 <= MMVQ_MAX_BATCH_SIZE;
         }
@@ -612,7 +610,14 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                     return 1;
             }
         }
-        return 1;
+        switch (type) {
+            case GGML_TYPE_Q8_0:
+                return ncols_dst <= 5 ? 8 : 4;
+            case GGML_TYPE_Q6_K:
+                return 4;
+            default:
+                return 1;
+        }
     }
     if (table_id == MMVQ_PARAMETERS_RDNA1) {
         switch (ncols_dst) {
