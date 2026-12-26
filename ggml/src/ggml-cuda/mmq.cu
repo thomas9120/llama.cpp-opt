@@ -293,6 +293,16 @@ static void ggml_cuda_mul_mat_q_impl(
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+#ifdef GGML_USE_HIP
+        if (ids && src0->type == GGML_TYPE_MXFP4 && !fallback && prec_src1 == GGML_PREC_Q8 && GGML_CUDA_CC_IS_RDNA3_5(cc) &&
+                ncols_opt >= 2 && ncols_opt <= 64) {
+            // One 64-column tile per expert; the kernel narrows it to the live rows.
+            const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(src0->type, 64, fallback, cc, prec_src1);
+            GGML_ASSERT(config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, cc) <= smpbo);
+            J_best = 64;
+            nthreads_best = config.nthreads;
+        }
+#endif
     }
     GGML_ASSERT(J_best > 0);
 

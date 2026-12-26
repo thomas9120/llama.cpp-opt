@@ -427,6 +427,43 @@ struct test_mxfp4_routes : public test_softcap_mxfp4 {
     }
 };
 
+// Deterministic expert loads cover the short MXFP4 tiles and a split expert.
+struct test_mxfp4_widths : public test_mxfp4_routes {
+    static constexpr int n_tokens = 96;
+
+    test_mxfp4_widths() : test_mxfp4_routes(n_tokens, false, true) {}
+
+    std::string op_desc(ggml_tensor *) override { return "MXFP4_WIDTHS"; }
+    std::string vars() override { return VARS_TO_STR1(ne); }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats, skip);
+        ggml_tensor * ids = nullptr;
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32 && t->op == GGML_OP_NONE) {
+                ids = t;
+                break;
+            }
+        }
+        GGML_ASSERT(ids && ids->ne[0] == n_mats && ids->ne[1] == n_tokens);
+        std::vector<int32_t> data(ids->ne[0]*ids->ne[1], 0);
+        for (int t = 0; t < n_tokens; ++t) {
+            int32_t * row = data.data() + t*ids->ne[0];
+            for (int e = 0; e < 7; ++e) {
+                row[e] = e;
+            }
+            for (int e = 0; e < 3; ++e) {
+                int expert = (t*3 + e) % 9 + 7;
+                if (expert == 8 && t % 3 == 0 && t < 48) {
+                    expert = 7;
+                }
+                row[7 + e] = expert;
+            }
+        }
+        ggml_backend_tensor_set(ids, data.data(), 0, data.size()*sizeof(int32_t));
+    }
+};
+
 // GGML_OP_NORM + GGML_OP_MUL + GGML_OP_ADD
 struct test_norm_mul_add : public test_case {
     const ggml_type type;
@@ -4528,6 +4565,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_mxfp4_routes(64, false, true));
     test_cases.emplace_back(new test_mxfp4_routes(129, true, true));
     test_cases.emplace_back(new test_mxfp4_routes(129, false, false));
+    test_cases.emplace_back(new test_mxfp4_widths());
 
     for (float eps : { 0.0f, 1e-6f, 1e-4f, 1e-1f, 10.f }) {
         for (uint32_t n : { 64, 1025 }) {
