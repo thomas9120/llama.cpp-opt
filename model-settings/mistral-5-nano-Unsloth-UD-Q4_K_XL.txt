@@ -1,5 +1,5 @@
 # Mistral 5 Nano Preview (Unsloth NemoChonk UD-Q4_K_XL), Windows HIP gfx1151
-# Load the first of the two main shards. See optimization/mistral-5-nano-rulith.md.
+# Load the first of the two main shards. 
 -ngl 99
 -fa on
 -ctk f16
