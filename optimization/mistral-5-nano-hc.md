@@ -60,6 +60,8 @@ ubatch 2048): HC GEMMs 127.6 ms/graph (7.4%) plus `l_out` adds 43.8 ms
 
 ## Phase 2 (only if phase 1 is short of the ceiling)
 
+The [three-stream write experiment](mistral-5-nano-hc-post-3.md) compared scalar and vectorized kernels. The scalar kernel is the current candidate.
+
 Fuse the RMS norm into `hc_pre` (Rulith `hc_pre_norm_3` style: stream
 read + norm + gamma in one kernel) and vectorize `hc_post_3`. This is a
 new kernel, not graph work, and should be a separate change after phase

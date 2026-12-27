@@ -212,6 +212,38 @@ static __global__ void dsv4_hc_post(
     dst[i0*sd0 + idst*sd1 + it*sd2] = ggml_cuda_cast<T>(sum);
 }
 
+#ifdef GGML_USE_HIP
+static __global__ void dsv4_hc_post_3(
+        const float * __restrict__ x,
+        const float * __restrict__ residual,
+        const float * __restrict__ post,
+        const float * __restrict__ comb,
+        float * __restrict__ dst,
+        uint32_t width,
+        uint32_t count) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) {
+        return;
+    }
+
+    const uint32_t base = i + 2*(i / width)*width;
+    const float update = x[i];
+    const float r0 = residual[base];
+    const float r1 = residual[base + width];
+    const float r2 = residual[base + 2*width];
+
+    // Match the generic kernel's rounded update product and source order.
+#pragma unroll
+    for (int stream = 0; stream < 3; ++stream) {
+        float sum = update * post[stream];
+        sum = fmaf(r0, comb[3*stream], sum);
+        sum = fmaf(r1, comb[3*stream + 1], sum);
+        sum = fmaf(r2, comb[3*stream + 2], sum);
+        dst[base + stream*width] = sum;
+    }
+}
+#endif
+
 // fused dst = scale_out*sigmoid(x*scale_in + base) + bias_out
 static __global__ void dsv4_hc_weights_f32(
         const float * x,
@@ -395,8 +427,24 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const int64_t hc       = residual->ne[1];
 
     const int block_size = 256;
-    const int64_t nr = n_embd * hc * n_tokens;
     const dim3 block_dims(block_size, 1, 1);
+
+#ifdef GGML_USE_HIP
+    if (dst->type == GGML_TYPE_F32 && hc == 3 && !gated && comb &&
+            GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx.device].cc) &&
+            n_tokens >= 128 && n_embd <= INT32_MAX / 3 / n_tokens &&
+            ggml_is_contiguous(x) && ggml_is_contiguous(residual) && ggml_is_contiguous(dst) &&
+            nbp0 == sizeof(float) && nbp1 == 0 && nbc0 == 3*sizeof(float) && nbc1 == sizeof(float) && nbc2 == 0) {
+        const uint32_t count = n_embd * n_tokens;
+        const dim3 grid_dims((count + block_size - 1) / block_size, 1, 1);
+        ggml_cuda_kernel_launch(dsv4_hc_post_3, ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream()),
+                (const float *) x->data, (const float *) residual->data, (const float *) post->data,
+                (const float *) comb->data, (float *) dst->data, (uint32_t) n_embd, count);
+        return;
+    }
+#endif
+
+    const int64_t nr = n_embd * hc * n_tokens;
     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 

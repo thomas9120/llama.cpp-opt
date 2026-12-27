@@ -1804,6 +1804,7 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     const bool    gate_prescaled;
     const ggml_type type;
     const bool    merged;
+    const bool    broadcast;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1811,7 +1812,7 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR7(type, n_embd, n_tokens, identity, gated, gate_prescaled, merged);
+        return VARS_TO_STR8(type, n_embd, n_tokens, identity, gated, gate_prescaled, merged, broadcast);
     }
 
     // gated: post = 2*sigmoid(post/hc) if gate_prescaled, else post = 2*sigmoid(post) as qwen4exp builds it now, so backends can fuse the chain
@@ -1823,10 +1824,11 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
         return type == GGML_TYPE_BF16 && gated ? 1e-4 : test_case::max_nmse_err();
     }
 
-    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool gate_prescaled = true, ggml_type type = GGML_TYPE_F32, bool merged = false)
-        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), gate_prescaled(gate_prescaled), type(type), merged(merged) {}
+    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool gate_prescaled = true, ggml_type type = GGML_TYPE_F32, bool merged = false, bool broadcast = false)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), gate_prescaled(gate_prescaled), type(type), merged(merged), broadcast(broadcast) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc = broadcast ? 3 : test_dsv4_hc::hc;
         ggml_tensor * x = ggml_new_tensor_2d(ctx, type, n_embd, n_tokens);
         ggml_set_name(x, "x");
 
@@ -1834,7 +1836,11 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
         ggml_set_name(residual, "residual");
 
         ggml_tensor * post;
-        if (merged) {
+        if (broadcast) {
+            ggml_tensor * weights = ggml_new_tensor_1d(ctx, type, hc);
+            ggml_set_name(weights, "post");
+            post = ggml_view_2d(ctx, weights, hc, n_tokens, 0, 0);
+        } else if (merged) {
             // the last hc columns of each row of [32 + hc, n_tokens]
             ggml_tensor * down_inject = ggml_new_tensor_2d(ctx, type, 32 + hc, n_tokens);
             ggml_set_name(down_inject, "post");
@@ -1851,7 +1857,13 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
 
         ggml_tensor * comb = nullptr;
         if (!identity) {
-            comb = ggml_new_tensor_3d(ctx, type, hc, hc, n_tokens);
+            if (broadcast) {
+                ggml_tensor * mix = ggml_new_tensor_2d(ctx, type, hc, hc);
+                ggml_set_name(mix, "comb");
+                comb = ggml_transpose(ctx, ggml_view_3d(ctx, mix, hc, hc, n_tokens, mix->nb[1], 0, 0));
+            } else {
+                comb = ggml_new_tensor_3d(ctx, type, hc, hc, n_tokens);
+            }
             ggml_set_name(comb, "comb");
         }
 
@@ -4007,6 +4019,7 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_dsv4_hc_post(1, 1));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17));
     test_cases.emplace_back(new test_dsv4_hc_post(128, 257));
+    test_cases.emplace_back(new test_dsv4_hc_post(3072, 128, false, false, true, GGML_TYPE_F32, false, true)); // NemoChonk
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 21));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 21, true));
