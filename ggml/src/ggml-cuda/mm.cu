@@ -380,7 +380,12 @@ static void ggml_cuda_mul_mat_via_type(ggml_backend_cuda_context & ctx, ggml_ten
 static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const ggml_prec prec = ggml_prec_get_acc(dst);
-    ggml_type compute_type = src0->type;
+
+    // RDNA 3.5 SGEMM is ~6x slower than the F16 GEMM on tall-skinny F32 weights (NemoChonk's 3072x512 router)
+    const bool f32_gemm_use_f16 = src0->type == GGML_TYPE_F32 && GGML_CUDA_CC_IS_RDNA3_5(cc) &&
+        src1->ne[1] >= 128 && src1->ne[2] == 1 && src1->ne[3] == 1 && ggml_is_contiguous(dst);
+
+    ggml_type compute_type = f32_gemm_use_f16 ? GGML_TYPE_F16 : src0->type;
     if (ggml_is_quantized(compute_type) || ggml_needs_scale(compute_type)) {
         compute_type = fast_fp16_hardware_available(cc) ? GGML_TYPE_F16 : GGML_TYPE_F32;
         if (ggml_cuda_info().devices[ctx.device].prefer_fp32_acc) {

@@ -238,12 +238,39 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     auto * x = build_inp_embd(model.tok_embd);
 
     const int64_t n_stream = hparams.dsv4_hc_mult;
-    auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
-    auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
-        auto * sum = build_lora_mm(weights, streams);
-        return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
+    // Both ops share the same stream layout. Keep the matrix path for LoRA.
+    const bool fused = cparams.fused_dsv4_hc_pre && cparams.fused_dsv4_hc_post && loras->empty();
+    auto * streams = fused
+        ? ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, x, n_embd, 1, n_tokens), n_embd, n_stream, n_tokens, 1)
+        : ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
+
+    auto as_f32 = [&](ggml_tensor * w) {
+        return w->type == GGML_TYPE_F32 ? w : ggml_cast(ctx0, w, GGML_TYPE_F32);
     };
-    auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
+    auto broadcast = [&](ggml_tensor * weights) {
+        return ggml_view_2d(ctx0, as_f32(weights), n_stream, n_tokens, 0, 0);
+    };
+    auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
+        ggml_tensor * sum;
+        if (fused) {
+            sum = ggml_dsv4_hc_pre(ctx0, streams, broadcast(weights));
+            if (il >= 0) {
+                res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, sum, il});
+            }
+        } else {
+            sum = ggml_reshape_2d(ctx0, build_lora_mm(weights, streams), n_embd, n_tokens);
+        }
+        return build_norm(sum, norm, nullptr, LLM_NORM_RMS, il);
+    };
+    auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update, int il) {
+        if (fused) {
+            // HC_POST indexes the mix by destination first. MUL_MAT indexes it by source first.
+            mix = as_f32(mix);
+            auto * comb = ggml_view_3d(ctx0, mix, n_stream, n_stream, n_tokens, mix->nb[1], 0, 0);
+            streams = ggml_dsv4_hc_post(ctx0, update, streams, broadcast(weights), ggml_transpose(ctx0, comb));
+            res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, streams, il});
+            return;
+        }
         auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
@@ -260,7 +287,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         } else {
             cur = build_mqa(inp, cur, il);
         }
-        write(l.hc_attn_mix, l.hc_attn_write, cur);
+        write(l.hc_attn_mix, l.hc_attn_write, cur, il);
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
             if (shortcut) {
@@ -273,7 +300,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                         nullptr,
                         LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
             }
-            write(l.hc_ffn_mix, l.hc_ffn_write, cur);
+            write(l.hc_ffn_mix, l.hc_ffn_write, cur, il);
         }
         cb(streams, "l_out", il);
     }
@@ -385,19 +412,66 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
     const int64_t channels = h*(d + r*(d + v));
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
 
-    auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
-    qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
-    qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
-    auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
-    auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
+    // the channels of the three projections, in the order of the convolution weights and of the state
+    const int64_t c_q = h*d;
+    const int64_t c_k = h*d*r;
+    const int64_t c_v = h*v*r;
+    GGML_ASSERT(c_q + c_k + c_v == channels);
 
-    auto part = [&](int64_t offset, int64_t width, int64_t steps) {
+    ggml_tensor * mixed_q = nullptr;
+    ggml_tensor * mixed_k = nullptr;
+    ggml_tensor * mixed_v = nullptr;
+
+    if (cparams.n_rs_seq > 0) {
+        // the rollback and replay paths read and write the state of all channels at once
+        auto * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
+        qkv = ggml_concat(ctx0, qkv, build_lora_mm(l.wv, x), 0);
+        qkv = ggml_reshape_3d(ctx0, qkv, channels, t, s);
+        auto * conv  = build_conv_state(inp, inp->mctx->get_r_l(il), qkv, hparams.ssm_d_conv, channels, il);
+        auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv, l.ssm_conv1d));
+        mixed_q = ggml_view_3d(ctx0, mixed, c_q, t, s, mixed->nb[1], mixed->nb[2], 0);
+        mixed_k = ggml_view_3d(ctx0, mixed, c_k, t, s, mixed->nb[1], mixed->nb[2], c_q*mixed->nb[0]);
+        mixed_v = ggml_view_3d(ctx0, mixed, c_v, t, s, mixed->nb[1], mixed->nb[2], (c_q + c_k)*mixed->nb[0]);
+    } else {
+        // one convolution per projection, the three outputs are never merged into one tensor
+        const int64_t d_conv = hparams.ssm_d_conv;
+        auto * conv_states_all = inp->mctx->get_r_l(il);
+        auto * conv_states     = build_rs(inp, conv_states_all, hparams.n_embd_r(), s);
+
+        const auto conv_part = [&](ggml_tensor * proj, int64_t c_off, int64_t c_len, const char * name) {
+            const size_t ts = ggml_type_size(conv_states->type);
+
+            // the nodes of this convolution stay next to each other, the fusion of the state window needs that order
+            auto * w = ggml_view_2d(ctx0, l.ssm_conv1d, d_conv, c_len, l.ssm_conv1d->nb[1],
+                    c_off*d_conv*ggml_type_size(l.ssm_conv1d->type));
+            ggml_build_forward_expand(gf, w);
+
+            auto * state = ggml_view_3d(ctx0, conv_states, d_conv - 1, c_len, s,
+                    (d_conv - 1)*ts, conv_states->nb[1], c_off*(d_conv - 1)*ts);
+
+            auto * conv_in = ggml_concat(ctx0, state, ggml_transpose(ctx0, ggml_reshape_3d(ctx0, proj, c_len, t, s)), 0);
+            cb(conv_in, name, il);
+
+            build_conv_state_store(inp, conv_states_all, conv_in, d_conv - 1, c_off*(d_conv - 1)*ts);
+
+            auto * mixed = ggml_silu(ctx0, ggml_ssm_conv(ctx0, conv_in, w));
+            ggml_build_forward_expand(gf, mixed);
+
+            return mixed;
+        };
+
+        mixed_q = conv_part(build_lora_mm(l.wq, x), 0,         c_q, "conv_input_q");
+        mixed_k = conv_part(build_lora_mm(l.wk, x), c_q,       c_k, "conv_input_k");
+        mixed_v = conv_part(build_lora_mm(l.wv, x), c_q + c_k, c_v, "conv_input_v");
+    }
+
+    auto part = [&](ggml_tensor * mixed, int64_t width, int64_t steps) {
         return ggml_view_4d(ctx0, mixed, width, h, steps, n_tokens,
-                width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
+                width*mixed->nb[0], width*h*mixed->nb[0], mixed->nb[1], 0);
     };
-    auto * q     = build_gdn_l2_norm(ctx0, part(0,   d, 1), 1e-6f);
-    auto * k     = build_gdn_l2_norm(ctx0, part(h*d, d, r), 1e-6f);
-    auto * value = part(h*d*(1 + r), v, r);
+    auto * q     = build_gdn_l2_norm(ctx0, part(mixed_q, d, 1), 1e-6f);
+    auto * k     = build_gdn_l2_norm(ctx0, part(mixed_k, d, r), 1e-6f);
+    auto * value = part(mixed_v, v, r);
     auto * beta = ggml_sigmoid(ctx0, build_lora_mm(l.ssm_beta, x));
     auto * g = ggml_softplus(ctx0, ggml_add(ctx0, build_lora_mm(l.ssm_alpha, x), l.ssm_dt_b));
     g = ggml_mul(ctx0, g, l.ssm_a);

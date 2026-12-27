@@ -1,5 +1,6 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
 
@@ -212,6 +213,91 @@ static __global__ void dsv4_hc_post(
     dst[i0*sd0 + idst*sd1 + it*sd2] = ggml_cuda_cast<T>(sum);
 }
 
+#ifdef GGML_USE_HIP
+static __global__ void dsv4_hc_pre_norm_3(const float4 * x, const float * weights, const float4 * gamma, float4 * dst, int width, float eps) {
+    const int i = threadIdx.x;
+    const int n = width / 4;
+    const int base = blockIdx.x * 3*n + i;
+    float4 v;
+    float sum = 0.0f;
+    if (i < n) {
+        const float4 a = x[base];
+        const float4 b = x[base + n];
+        const float4 c = x[base + 2*n];
+        v.x = fmaf(c.x, weights[2], fmaf(b.x, weights[1], a.x*weights[0]));
+        v.y = fmaf(c.y, weights[2], fmaf(b.y, weights[1], a.y*weights[0]));
+        v.z = fmaf(c.z, weights[2], fmaf(b.z, weights[1], a.z*weights[0]));
+        v.w = fmaf(c.w, weights[2], fmaf(b.w, weights[1], a.w*weights[0]));
+        sum = v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+    }
+
+    // Match the float4 grouping and block reduction in rms_norm_f32.
+    __shared__ float partial[32];
+    sum = block_reduce<block_reduce_method::SUM, 1024>(sum, partial);
+    if (i < n) {
+        const float scale = rsqrtf(sum / width + eps);
+        const float4 g = gamma[i];
+        dst[blockIdx.x*n + i] = make_float4(scale*v.x*g.x, scale*v.y*g.y, scale*v.z*g.z, scale*v.w*g.w);
+    }
+}
+
+bool ggml_cuda_try_dsv4_hc_pre_norm_3(ggml_backend_cuda_context & ctx, const ggml_tensor * pre, const ggml_tensor * norm, ggml_tensor * dst) {
+    const ggml_tensor * x = pre->src[0];
+    const ggml_tensor * w = pre->src[1];
+    const ggml_tensor * gamma = dst->src[1];
+    const int64_t width = pre->ne[0];
+    const int64_t nt    = pre->ne[1];
+    if (!GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx.device].cc) ||
+            norm->src[0] != pre || dst->src[0] != norm ||
+            ggml_get_op_params_f32(pre, 0) != 1.0f || ggml_get_op_params_i32(pre, 1) != 0 ||
+            width != 3072 || nt < 128 || nt > INT32_MAX / (3*width) || !ggml_is_matrix(pre) ||
+            x->ne[0] != width || x->ne[1] != 3 || x->ne[2] != nt || x->ne[3] != 1 ||
+            w->ne[0] != 3 || w->ne[1] != nt || !ggml_is_matrix(w) || w->nb[0] != sizeof(float) || w->nb[1] != 0 ||
+            gamma->ne[0] != width || !ggml_is_vector(gamma) ||
+            x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || gamma->type != GGML_TYPE_F32 ||
+            pre->type != GGML_TYPE_F32 || norm->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(gamma) || !ggml_is_contiguous(dst) ||
+            !ggml_cuda_is_aligned(x, 16) || !ggml_cuda_is_aligned(gamma, 16) || !ggml_cuda_is_aligned(dst, 16)) {
+        return false;
+    }
+
+    const ggml_cuda_kernel_launch_params params(dim3(nt, 1, 1), dim3(1024, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(dsv4_hc_pre_norm_3, params, (const float4 *) x->data, (const float *) w->data,
+            (const float4 *) gamma->data, (float4 *) dst->data, (int) width, ggml_get_op_params_f32(norm, 0));
+    return true;
+}
+
+static __global__ void dsv4_hc_post_3(
+        const float * __restrict__ x,
+        const float * __restrict__ residual,
+        const float * __restrict__ post,
+        const float * __restrict__ comb,
+        float * __restrict__ dst,
+        uint32_t width,
+        uint32_t count) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) {
+        return;
+    }
+
+    const uint32_t base = i + 2*(i / width)*width;
+    const float update = x[i];
+    const float r0 = residual[base];
+    const float r1 = residual[base + width];
+    const float r2 = residual[base + 2*width];
+
+    // Match the generic kernel's rounded update product and source order.
+#pragma unroll
+    for (int stream = 0; stream < 3; ++stream) {
+        float sum = update * post[stream];
+        sum = fmaf(r0, comb[3*stream], sum);
+        sum = fmaf(r1, comb[3*stream + 1], sum);
+        sum = fmaf(r2, comb[3*stream + 2], sum);
+        dst[base + stream*width] = sum;
+    }
+}
+#endif
+
 // fused dst = scale_out*sigmoid(x*scale_in + base) + bias_out
 static __global__ void dsv4_hc_weights_f32(
         const float * x,
@@ -395,8 +481,24 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const int64_t hc       = residual->ne[1];
 
     const int block_size = 256;
-    const int64_t nr = n_embd * hc * n_tokens;
     const dim3 block_dims(block_size, 1, 1);
+
+#ifdef GGML_USE_HIP
+    if (dst->type == GGML_TYPE_F32 && hc == 3 && !gated && comb &&
+            GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx.device].cc) &&
+            n_tokens >= 128 && n_embd <= INT32_MAX / 3 / n_tokens &&
+            ggml_is_contiguous(x) && ggml_is_contiguous(residual) && ggml_is_contiguous(dst) &&
+            nbp0 == sizeof(float) && nbp1 == 0 && nbc0 == 3*sizeof(float) && nbc1 == sizeof(float) && nbc2 == 0) {
+        const uint32_t count = n_embd * n_tokens;
+        const dim3 grid_dims((count + block_size - 1) / block_size, 1, 1);
+        ggml_cuda_kernel_launch(dsv4_hc_post_3, ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream()),
+                (const float *) x->data, (const float *) residual->data, (const float *) post->data,
+                (const float *) comb->data, (float *) dst->data, (uint32_t) n_embd, count);
+        return;
+    }
+#endif
+
+    const int64_t nr = n_embd * hc * n_tokens;
     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
