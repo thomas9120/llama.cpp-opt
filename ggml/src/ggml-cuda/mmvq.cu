@@ -782,6 +782,14 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
                 return 1;
         }
     }
+    if (table_id == MMVQ_PARAMETERS_RDNA3_5 && ncols_dst == 1) {
+        switch (type) { // tuned on Radeon 8060S (gfx1151)
+            case GGML_TYPE_MXFP4:
+                return 2;
+            default:
+                return 1;
+        }
+    }
     return 1;
 }
 
