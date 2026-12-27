@@ -1760,6 +1760,9 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     const int64_t n_tokens;
     const bool    gated;
     const ggml_type type;
+    const bool    norm;
+
+    bool run_whole_graph() override { return norm; }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1767,11 +1770,11 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR5(type, n_embd, n_hc, n_tokens, gated);
+        return VARS_TO_STR6(type, n_embd, n_hc, n_tokens, gated, norm);
     }
 
-    test_dsv4_hc_pre(int64_t n_embd = 31, int64_t n_hc = 4, int64_t n_tokens = 17, bool gated = false, ggml_type type = GGML_TYPE_F32)
-        : n_embd(n_embd), n_hc(n_hc), n_tokens(n_tokens), gated(gated), type(type) {}
+    test_dsv4_hc_pre(int64_t n_embd = 31, int64_t n_hc = 4, int64_t n_tokens = 17, bool gated = false, ggml_type type = GGML_TYPE_F32, bool norm = false)
+        : n_embd(n_embd), n_hc(n_hc), n_tokens(n_tokens), gated(gated), type(type), norm(norm) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_3d(ctx, type, n_embd, n_hc, n_tokens);
@@ -1783,10 +1786,18 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
 
             out = ggml_dsv4_hc_pre_gated(ctx, x, gate, 1.0f/n_hc);
         } else {
-            ggml_tensor * weights = ggml_new_tensor_2d(ctx, type, n_hc, n_tokens);
+            ggml_tensor * weights = ggml_new_tensor_2d(ctx, type, n_hc, norm ? 1 : n_tokens);
             ggml_set_name(weights, "weights");
 
+            if (norm) {
+                weights = ggml_view_2d(ctx, weights, n_hc, n_tokens, 0, 0);
+            }
             out = ggml_dsv4_hc_pre(ctx, x, weights);
+            if (norm) {
+                ggml_tensor * gamma = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_embd);
+                ggml_set_name(gamma, "gamma");
+                out = ggml_mul(ctx, ggml_rms_norm(ctx, out, 1e-5f), gamma);
+            }
         }
         ggml_set_name(out, "out");
         return out;
@@ -4008,6 +4019,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17));
     test_cases.emplace_back(new test_dsv4_hc_pre(128, 4, 257));
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21));
+    for (int64_t nt : {127, 128, 129}) {
+        test_cases.emplace_back(new test_dsv4_hc_pre(3072, 3, nt, false, GGML_TYPE_F32, true));
+    }
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, false, GGML_TYPE_BF16));

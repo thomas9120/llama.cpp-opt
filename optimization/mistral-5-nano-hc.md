@@ -58,11 +58,8 @@ ubatch 2048): HC GEMMs 127.6 ms/graph (7.4%) plus `l_out` adds 43.8 ms
   Success gate: PP 2048 gain at or above ~3%; below that, the kernels
   are not the bottleneck and phase 2 is pointless.
 
-## Phase 2 (only if phase 1 is short of the ceiling)
+## Phase 2 results
 
-The [three-stream write experiment](mistral-5-nano-hc-post-3.md) compared scalar and vectorized kernels. The scalar kernel is the current candidate.
+The [three-stream write experiment](mistral-5-nano-hc-post-3.md) selected the scalar kernel, committed in `282c6fc9b`. The [fused three-stream read](mistral-5-nano-hc-pre-norm-3.md) combines HC_PRE, RMS normalization and gamma multiplication for F32 prefills.
 
-Fuse the RMS norm into `hc_pre` (Rulith `hc_pre_norm_3` style: stream
-read + norm + gamma in one kernel) and vectorize `hc_post_3`. This is a
-new kernel, not graph work, and should be a separate change after phase
-1 is measured. F16 HC reads (Gufo +1.4% at 8K) are a later option.
+F16 HC reads (Gufo +1.4% at 8K) remain a later option.
