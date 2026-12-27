@@ -227,23 +227,76 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back(
 
 // has_fusion: x and x_gate are the up and gate weights.
 // dst is a tensor of type type_dst, offset_dst is the offset of the tile in its values.
-template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion>
+// load_J: tile width used to load x; J can be narrower for short MXFP4 tiles.
+template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool has_fusion, int load_J = J>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
         const char * __restrict__ x, const char * __restrict__ x_gate, const int offset_x, const int * __restrict__ y,
         const int * __restrict__ ids_dst, void * __restrict__ dst, const int64_t offset_dst, float * __restrict__ tmp_fixup,
         const float * __restrict__ y_scale, const ggml_glu_op glu_op, const float glu_limit,
         const float * __restrict__ x_scale, const float * __restrict__ gate_scale,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
-        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop, const ggml_type type_dst) {
+        const int tile_x_i_max, const int tile_y_j_sup, const int kb0_start, const int kb0_stop, const ggml_type type_dst,
+        const bool narrow = false, const bool relu_sqr = false) {
     static_assert(!(fixup && has_fusion), "the fused gate/up path does not split K");
     static_assert(!(fallback && has_fusion), "the fused gate/up path needs nrows_x % 128 == 0");
 
+#if defined(RDNA3_5) && defined(AMD_WMMA_AVAILABLE)
+    if constexpr (J == load_J && !fixup && type == GGML_TYPE_MXFP4 && !fallback && prec_src1 == GGML_PREC_Q8 && !has_fusion) {
+        if (narrow && J > 16) {
+            if (tile_y_j_sup <= 16) {
+                mul_mat_q_process_tile<type, 16, fallback, fixup, prec_src1, has_fusion, J>(
+                    x, x_gate, offset_x, y, ids_dst, dst, offset_dst, tmp_fixup, y_scale, glu_op, glu_limit,
+                    x_scale, gate_scale, stride_row_x, ncols_y, stride_col_dst, tile_x_i_max, tile_y_j_sup,
+                    kb0_start, kb0_stop, type_dst, false, relu_sqr);
+                return;
+            }
+            if constexpr (J > 32) {
+                if (tile_y_j_sup <= 32) {
+                    mul_mat_q_process_tile<type, 32, fallback, fixup, prec_src1, has_fusion, J>(
+                        x, x_gate, offset_x, y, ids_dst, dst, offset_dst, tmp_fixup, y_scale, glu_op, glu_limit,
+                        x_scale, gate_scale, stride_row_x, ncols_y, stride_col_dst, tile_x_i_max, tile_y_j_sup,
+                        kb0_start, kb0_stop, type_dst, false, relu_sqr);
+                    return;
+                }
+            }
+            if constexpr (J > 48) {
+                if (tile_y_j_sup <= 48) {
+                    mul_mat_q_process_tile<type, 48, fallback, fixup, prec_src1, has_fusion, J>(
+                        x, x_gate, offset_x, y, ids_dst, dst, offset_dst, tmp_fixup, y_scale, glu_op, glu_limit,
+                        x_scale, gate_scale, stride_row_x, ncols_y, stride_col_dst, tile_x_i_max, tile_y_j_sup,
+                        kb0_start, kb0_stop, type_dst, false, relu_sqr);
+                    return;
+                }
+            }
+            if constexpr (J > 64) {
+                if (tile_y_j_sup <= 64) {
+                    mul_mat_q_process_tile<type, 64, fallback, fixup, prec_src1, has_fusion, J>(
+                        x, x_gate, offset_x, y, ids_dst, dst, offset_dst, tmp_fixup, y_scale, glu_op, glu_limit,
+                        x_scale, gate_scale, stride_row_x, ncols_y, stride_col_dst, tile_x_i_max, tile_y_j_sup,
+                        kb0_start, kb0_stop, type_dst, false, relu_sqr);
+                    return;
+                }
+            }
+        }
+    }
+#endif
+
     constexpr int              warp_size  = ggml_cuda_get_physical_warp_size();
-    constexpr int              nwarps     = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
+    constexpr int              nwarps     = ggml_cuda_mmq_get_nthreads(type, load_J, fallback, prec_src1) / warp_size;
     constexpr int              qk         = ggml_cuda_type_traits<type>::qk;
-    constexpr int              I          = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
-    constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, fallback, prec_src1, has_fusion>();
+    constexpr int              I          = ggml_cuda_mmq_get_I(type, load_J, fallback, prec_src1);
+    constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, load_J, fallback, prec_src1, has_fusion>();
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>();
+
+    if constexpr (J != load_J) {
+        static_assert(type == GGML_TYPE_MXFP4 && !fallback && prec_src1 == GGML_PREC_Q8);
+        static_assert(ggml_cuda_mmq_get_rows_per_warp(type, J, fallback, prec_src1) ==
+                      ggml_cuda_mmq_get_rows_per_warp(type, load_J, fallback, prec_src1));
+        static_assert(ggml_cuda_mmq_get_sram_stride(type, J, fallback, prec_src1) ==
+                      ggml_cuda_mmq_get_sram_stride(type, load_J, fallback, prec_src1));
+        static_assert(ggml_cuda_mmq_get_K_vram(type, J, fallback, prec_src1) ==
+                      ggml_cuda_mmq_get_K_vram(type, load_J, fallback, prec_src1));
+    }
 
     extern __shared__ int data_mul_mat_q[];
     int * tile_y = data_mul_mat_q + J;
@@ -299,6 +352,19 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
     }
+
+#if defined(RDNA3_5) && defined(AMD_WMMA_AVAILABLE)
+    if constexpr (type == GGML_TYPE_MXFP4 && !fixup && prec_src1 == GGML_PREC_Q8 && !has_fusion) {
+        if (relu_sqr) {
+            constexpr int nsum = J*I / (nwarps*warp_size);
+#pragma unroll
+            for (int i = 0; i < nsum; ++i) {
+                const float positive = fmaxf(tanhf(sum[i] * (1.0f/16.0f)) * 16.0f, 0.0f);
+                sum[i] = positive * positive;
+            }
+        }
+    }
+#endif
 
     if (fixup) {
         ggml_cuda_mmq_write_back<type, J, fallback, prec_src1, has_fusion, GGML_TYPE_F32>(
@@ -484,7 +550,7 @@ static __global__ void mul_mat_q(
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, has_fusion>
             (x, x_gate, offset_x, y + offset_y, ids_dst_shared, dst, offset_dst, tmp_fixup, y_scale_tile,
              glu_op, glu_limit, x_scale_tile, gate_scale_tile, stride_row_x, ncols_y, stride_col_dst,
-             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, type_dst);
+             tile_x_i_max, col_high - col_low, 0, blocks_per_ne00.z, type_dst, ids_dst != nullptr);
         return;
     }
 
