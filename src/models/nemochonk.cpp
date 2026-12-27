@@ -2,6 +2,9 @@
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
+#include <cstdlib>
+#include <limits>
+
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,  hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_EPS,      hparams.f_norm_eps);
@@ -230,7 +233,20 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     }
     cb(x, "result_norm", -1);
     res->t_embd = x;
-    res->t_logits = build_lora_mm(model.output, x);
+    const char * rows = draft ? std::getenv("LLAMA_NEMOCHONK_MTP_ROWS") : nullptr;
+    char * end = nullptr;
+    const int64_t keep = rows ? std::strtoll(rows, &end, 10) : 0;
+    auto * head = model.output;
+    if (keep > 0 && *end == '\0' && keep < head->ne[1] && keep % 1024 == 0 &&
+            head->type == GGML_TYPE_Q8_0 && loras->empty() && !get_weight_scale(head) && !get_input_scale(head)) {
+        // Keep token IDs unchanged and exclude omitted rows from draft sampling.
+        auto * prefix = ggml_view_2d(ctx0, head, head->ne[0], keep, head->nb[1], 0);
+        auto * logits = build_lora_mm(prefix, build_hadamard_input(head, x));
+        auto * tail = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, head->ne[1] - keep, logits->ne[1]);
+        res->t_logits = ggml_concat(ctx0, logits, ggml_fill(ctx0, tail, -std::numeric_limits<float>::infinity()), 0);
+    } else {
+        res->t_logits = build_lora_mm(head, x);
+    }
     cb(res->t_logits, "result_output", -1);
 }
 
