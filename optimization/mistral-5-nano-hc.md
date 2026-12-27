@@ -1,5 +1,7 @@
 # Mistral 5 Nano: hyper-connection conversion plan
 
+Phase 1 is implemented. See [measurements and output checks](mistral-5-nano-hc-results.md) for the results and the differences from this plan. The mix view needs a transpose, and the original matrix path handles unsupported devices and LoRA.
+
 Target: replace the per-layer F32 GEMMs and adds that read and write the
 three residual streams in `src/models/nemochonk.cpp` with the existing
 `ggml_dsv4_hc_pre` / `ggml_dsv4_hc_post` ops. Profile evidence (PP 2048,
@@ -19,7 +21,7 @@ ubatch 2048): HC GEMMs 127.6 ms/graph (7.4%) plus `l_out` adds 43.8 ms
   - read: `sum_h streams[h] * read_weight[h]`, then RMS norm.
   - write: `new_stream[dst] = sum_src mix[dst, src] * streams[src]
     + write_weight[dst] * update`, which is `hc_post` with
-    `post = write_weight` and `comb = mix`.
+    `post = write_weight` and `comb = transpose(mix)` in ggml dimension order.
 
 ## Traps
 
@@ -32,49 +34,32 @@ ubatch 2048): HC GEMMs 127.6 ms/graph (7.4%) plus `l_out` adds 43.8 ms
 2. Weight broadcasts. Nano weights are 1D `[3]` and 2D `[3, 3]`, while
    the ops want `[hc, n_tokens]` and `[hc, hc, n_tokens]`. Use
    `ggml_view_2d(ctx0, w, hc, n_tokens, 0, 0)` (zero token stride) and
-   `ggml_view_3d(ctx0, mix, hc, hc, n_tokens, mix->nb[1], 0, 0)`.
+   `ggml_transpose(ctx0, ggml_view_3d(ctx0, mix, hc, hc, n_tokens, mix->nb[1], 0, 0))`.
    A plain `reshape` would read out of bounds.
 3. Not bit-exact. `hc_pre` sums the three streams in `ih` order; the
    hipBLAS GEMM reduction order is not guaranteed to match. Validate by
    token agreement and perplexity tolerance, not by hash equality.
    The GDP q-skip bar does not apply here.
 
-## Implementation (one file: `src/models/nemochonk.cpp`)
+## Implementation in `src/models/nemochonk.cpp`
 
-1. Replace the `streams` repeat with the `[n_embd, n_stream, n_tokens]`
-   form above.
-2. `read()`: when `cparams.fused_dsv4_hc_pre`, call
-   `ggml_dsv4_hc_pre(ctx0, streams, view_2d(weights, hc, n_tokens, 0, 0))`
-   and keep the existing `build_norm` call. Otherwise fall back to the
-   manual per-stream `view_2d` + `mul` + `add` sum (the DeepSeek-V4
-   fallback pattern).
-3. `write()`: when `cparams.fused_dsv4_hc_post`, assign
-   `streams = ggml_dsv4_hc_post(ctx0, update, streams,
-   view_2d(weights, hc, n_tokens, 0, 0),
-   view_3d(mix, hc, hc, n_tokens, mix->nb[1], 0, 0))`.
-   Otherwise keep a manual 3 x 3 mix + gated-add fallback. Keep
-   `cb(streams, "l_out", il)`.
-4. Gate on the existing `cparams.fused_dsv4_hc_pre` / `_post` flags so
-   backends without the ops keep the manual path. Do not touch
-   `dsv4-hc.cu`, DeepSeek-V4, or the MTP graph.
+1. Use the new stream layout when both `cparams.fused_dsv4_hc_pre` and `cparams.fused_dsv4_hc_post` are enabled and no LoRA is active. Otherwise keep the original layout and `build_lora_mm` path.
+2. In `read()`, call `ggml_dsv4_hc_pre` with the broadcast weights and keep the existing `build_norm` call.
+3. In `write()`, call `ggml_dsv4_hc_post` with the broadcast weights and transposed mix view. Keep `cb(streams, "l_out", il)`.
+4. Register the fused layer nodes for the existing device probes. Leave `dsv4-hc.cu`, DeepSeek-V4 and the MTP graph unchanged.
 
 ## Validation and measurement
 
 - Build with `scripts/build-strix-halo.ps1`.
-- Correctness: greedy `llama-cli` token comparison on several fixed
-  prompts (expect agreement or only last-bit divergence), plus
-  `llama-perplexity` on a fixed file within tolerance; CPU-backend smoke
-  (`-d CPU`) to exercise the CPU kernels.
+- Compare greedy token IDs on fixed prompts, check `llama-perplexity` on a fixed file and run a CPU smoke test with `llama-bench -ngl 0 -dev none -nopo 1 -nkvo 1`. The `-d` flag sets the cached depth.
 - Benchmarks (same protocol as the GDP table): PP 512 / 2048 / 4096,
   depth 30000, TG 128, median of run medians.
-- Re-profile on the profile branch (cherry-pick the change) to confirm
-  the `3x1` / `3x3` / `1x3` F32 GEMM buckets and `l_out` adds are gone.
+- Use the merged profiler to confirm the `3x1` / `3x3` / `1x3` F32 GEMM buckets and `l_out` adds are gone.
   Success gate: PP 2048 gain at or above ~3%; below that, the kernels
   are not the bottleneck and phase 2 is pointless.
 
-## Phase 2 (only if phase 1 is short of the ceiling)
+## Phase 2 results
 
-Fuse the RMS norm into `hc_pre` (Rulith `hc_pre_norm_3` style: stream
-read + norm + gamma in one kernel) and vectorize `hc_post_3`. This is a
-new kernel, not graph work, and should be a separate change after phase
-1 is measured. F16 HC reads (Gufo +1.4% at 8K) are a later option.
+The [three-stream write experiment](mistral-5-nano-hc-post-3.md) selected the scalar kernel, committed in `282c6fc9b`. The [fused three-stream read](mistral-5-nano-hc-pre-norm-3.md) combines HC_PRE, RMS normalization and gamma multiplication for F32 prefills.
+
+F16 HC reads (Gufo +1.4% at 8K) remain a later option.

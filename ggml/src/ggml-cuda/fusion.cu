@@ -2230,6 +2230,17 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+#ifdef GGML_USE_HIP
+    if (node->op == GGML_OP_DSV4_HC_PRE && cuda_ctx->stream_context().concurrent_events.empty() &&
+            ggml_can_fuse(cgraph, i, { GGML_OP_DSV4_HC_PRE, GGML_OP_RMS_NORM, GGML_OP_MUL })) {
+        const int last = i + 2;
+        if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &last, 1, nullptr, true) &&
+                ggml_cuda_try_dsv4_hc_pre_norm_3(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[last])) {
+            return 2;
+        }
+    }
+#endif
+
     if (node->op == GGML_OP_RMS_NORM) {
         if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
             return n;

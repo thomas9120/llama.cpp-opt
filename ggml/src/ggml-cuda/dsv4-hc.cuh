@@ -1,6 +1,10 @@
 #include "common-context.cuh"
 #include "ggml.h"
 
+#ifdef GGML_USE_HIP
+bool ggml_cuda_try_dsv4_hc_pre_norm_3(ggml_backend_cuda_context & ctx, const ggml_tensor * pre, const ggml_tensor * norm, ggml_tensor * dst);
+#endif
+
 void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 // weights_scale: the SCALE node of a fused MUL -> ADD -> SIGMOID -> SCALE chain feeding src[1]
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale = nullptr);
