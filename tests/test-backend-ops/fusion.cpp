@@ -2234,6 +2234,97 @@ struct test_ssm_conv_state : public test_case {
     }
 };
 
+struct test_gdp_prefill : public test_ssm_conv_state {
+    test_gdp_prefill(int64_t Ts = 16)
+        : test_ssm_conv_state(16896, Ts, 1, false, false, GGML_TYPE_F32, false) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDP_PREFILL";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(0x6d4e);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE || t->view_src != nullptr) {
+                continue;
+            }
+            GGML_ASSERT(t->type == GGML_TYPE_F32);
+            std::vector<float> data(ggml_nelements(t));
+            const float scale = strcmp(t->name, "a") == 0 ? 0.1f : 1.0f;
+            for (float & x : data) {
+                x = scale*dist(rng);
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * mixed = test_ssm_conv_state::build_graph(ctx);
+
+        constexpr int64_t H = 24;
+        constexpr int64_t D = 128;
+        constexpr int64_t V = 64;
+        constexpr int64_t R = 3;
+        const int64_t T = Ts;
+        const float eps = 1e-6f;
+
+        const auto part = [&](int64_t offset, int64_t width, int64_t steps) {
+            return ggml_view_4d(ctx, mixed, width, H, steps, T,
+                width*mixed->nb[0], width*H*mixed->nb[0], mixed->nb[1], offset*mixed->nb[0]);
+        };
+
+        ggml_tensor * q = ggml_scale(ctx, ggml_rms_norm(ctx, part(0, D, 1), eps/D), 1.0f/sqrtf((float) D));
+        ggml_tensor * k = ggml_scale(ctx, ggml_rms_norm(ctx, part(H*D, D, R), eps/D), 1.0f/sqrtf((float) D));
+        ggml_tensor * v = part(H*D*(1 + R), V, R);
+
+        ggml_tensor * alpha = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T);
+        ggml_tensor * dt = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_set_name(a, "a");
+        ggml_tensor * g = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), a);
+        g = ggml_pad(ctx, ggml_reshape_3d(ctx, g, H, 1, T), 0, R - 1, 0, 0);
+
+        ggml_tensor * beta = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H*R, T);
+        beta = ggml_sigmoid(ctx, beta);
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, D, H, 1);
+
+        q = ggml_pad_ext(ctx, q, 0, 0, 0, 0, R - 1, 0, 0, 0);
+        v = ggml_pad(ctx, v, D - V, 0, 0, 0);
+
+        q = ggml_reshape_4d(ctx, q, D, H, T*R, 1);
+        k = ggml_reshape_4d(ctx, k, D, H, T*R, 1);
+        v = ggml_reshape_4d(ctx, v, D, H, T*R, 1);
+        g = ggml_reshape_4d(ctx, g, 1, H, T*R, 1);
+        beta = ggml_reshape_4d(ctx, beta, 1, H, T*R, 1);
+
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+        verify.push_back(q);
+        verify.push_back(k);
+        verify.push_back(v);
+
+        ggml_tensor * out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state,
+            nullptr, nullptr, nullptr, nullptr, false);
+        ggml_set_name(out, "gdn_out");
+        verify.push_back(out);
+
+        const size_t row = ggml_row_size(out->type, D);
+        ggml_tensor * attn = ggml_view_4d(ctx, out, D, H, T*R, 1, row, row*H, row*H*T*R, 0);
+        attn = ggml_dup(ctx, attn);
+        ggml_set_name(attn, "attn");
+        verify.push_back(attn);
+
+        ggml_tensor * new_state = ggml_view_4d(ctx, out, D, D, H, 1,
+            row, row*D, row*D*H, row*H*T*R);
+        ggml_set_name(new_state, "new_state");
+        verify.push_back(new_state);
+        return attn;
+    }
+};
+
 // the gated delta net of a recurrent layer and its inputs (build_recurrent_attn), with the nodes in the order of the
 // CUDA graph_optimize: q, k = rms_norm + scale of the conv output, the gate = softplus(alpha + dt)*a, beta = sigmoid
 // of its logits, the gdn, then the store of the new state and, with replay rollback, of the inputs
@@ -5236,6 +5327,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     for (int n : {5, 8}) {
         test_cases.emplace_back(new test_moe_down_sum(GGML_TYPE_Q4_0, 16, 6, 64, 512, 0, n));
+    }
+
+    for (int64_t Ts : {15, 16, 63, 64, 65, 127, 128, 129}) {
+        test_cases.emplace_back(new test_gdp_prefill(Ts));
     }
 
     // conv state + store + ssm_conv + silu fusion (including multi-tile prompt lengths > 64)
