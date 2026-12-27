@@ -238,12 +238,39 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
     auto * x = build_inp_embd(model.tok_embd);
 
     const int64_t n_stream = hparams.dsv4_hc_mult;
-    auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
-    auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
-        auto * sum = build_lora_mm(weights, streams);
-        return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
+    // Both ops share the same stream layout. Keep the matrix path for LoRA.
+    const bool fused = cparams.fused_dsv4_hc_pre && cparams.fused_dsv4_hc_post && loras->empty();
+    auto * streams = fused
+        ? ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, x, n_embd, 1, n_tokens), n_embd, n_stream, n_tokens, 1)
+        : ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
+
+    auto as_f32 = [&](ggml_tensor * w) {
+        return w->type == GGML_TYPE_F32 ? w : ggml_cast(ctx0, w, GGML_TYPE_F32);
     };
-    auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
+    auto broadcast = [&](ggml_tensor * weights) {
+        return ggml_view_2d(ctx0, as_f32(weights), n_stream, n_tokens, 0, 0);
+    };
+    auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
+        ggml_tensor * sum;
+        if (fused) {
+            sum = ggml_dsv4_hc_pre(ctx0, streams, broadcast(weights));
+            if (il >= 0) {
+                res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, sum, il});
+            }
+        } else {
+            sum = ggml_reshape_2d(ctx0, build_lora_mm(weights, streams), n_embd, n_tokens);
+        }
+        return build_norm(sum, norm, nullptr, LLM_NORM_RMS, il);
+    };
+    auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update, int il) {
+        if (fused) {
+            // HC_POST indexes the mix by destination first. MUL_MAT indexes it by source first.
+            mix = as_f32(mix);
+            auto * comb = ggml_view_3d(ctx0, mix, n_stream, n_stream, n_tokens, mix->nb[1], 0, 0);
+            streams = ggml_dsv4_hc_post(ctx0, update, streams, broadcast(weights), ggml_transpose(ctx0, comb));
+            res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, streams, il});
+            return;
+        }
         auto * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
         auto * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
         streams = ggml_add(ctx0, build_lora_mm(mix, streams), build_lora_mm(w, u));
@@ -260,7 +287,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
         } else {
             cur = build_mqa(inp, cur, il);
         }
-        write(l.hc_attn_mix, l.hc_attn_write, cur);
+        write(l.hc_attn_mix, l.hc_attn_write, cur, il);
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
             if (shortcut) {
@@ -273,7 +300,7 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
                         nullptr,
                         LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
             }
-            write(l.hc_ffn_mix, l.hc_ffn_write, cur);
+            write(l.hc_ffn_mix, l.hc_ffn_write, cur, il);
         }
         cb(streams, "l_out", il);
     }
