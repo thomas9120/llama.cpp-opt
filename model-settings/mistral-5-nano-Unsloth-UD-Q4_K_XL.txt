@@ -1,5 +1,7 @@
 # Mistral 5 Nano Preview (Unsloth NemoChonk UD-Q4_K_XL), Windows HIP gfx1151
-# Load the first of the two main shards. 
+# Verified on HEAD 42a5e7435 (build 13768). See optimization/mistral-5-nano-settings-verification.md
+# PP512 1132, PP2048 1366, TG128 32.0 tok/s at depth 0; TG128 29.8 at depth 30000.
+# Load the first of the two main shards.
 -ngl 99
 -fa on
 -ctk f16
@@ -12,9 +14,13 @@
 -np 1
 --cache-ram 0
 
-# Optional MTP for speed. Greedy output differed on 3/6 prompts.
-# Resolve the draft path relative to the model directory.
+# Optional MTP for speed. Greedy output differed from ordinary on 2/6 prompts
+# at depth 3 with pruning, 3/6 at depth 2 full head. Keep ordinary for exact
+# comparisons. Resolve the draft path relative to the model directory.
 # --spec-type draft-mtp
 # --spec-draft-model mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
 # --spec-draft-ngl 99
-# --spec-draft-n-max 2
+# --spec-draft-n-max 3
+# With pruning (fastest measured: median 46.1 tok/s, wall 10.45 s vs 13.55 s
+# ordinary on six short prompts), set before starting the server:
+#   LLAMA_NEMOCHONK_MTP_ROWS=65536
