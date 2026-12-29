@@ -29,5 +29,11 @@ The third conflict is in `AGENTS.md`. Review fork instructions separately from k
 
 - [x] Record the GPU, driver, HIP runtime, build flags, model hashes and commands. For the integration build, use the [Strix Halo build script](scripts/build-strix-halo.ps1) in a separate worktree and match the recorded settings.
 - [x] Measure [Mistral 5 Nano](optimization/mistral-5-nano-baseline.md) and [Muse-Glimmer](optimization/muse-glimmer-baseline.md) on the fork before merging. Record prompt and generation tokens/s, peak memory and speculative acceptance where applicable.
-- [ ] Inspect all shared edits, including clean merges in GPU code and `tests/test-backend-ops/{fusion,gemm,other}.cpp`. Review `.gitignore`, Strix Halo presets, ROCm configuration and workflow changes separately.
-- [ ] Build the integration branch and run relevant HIP backend tests. Compare model output and repeat the baseline runs under identical settings. Document any replaced tuning with evidence before merging into GFX1151.
+- [x] Inspect shared edits, including GPU code and `tests/test-backend-ops/{fusion,gemm,other}.cpp`. The sync keeps the fork's `AGENTS.md`, Strix Halo presets, ROCm configuration and workflows. The new ignore exception allows tuning data logs.
+- [x] Build the integration branch and run HIP backend tests. See [integration results](optimization/sync-2026-12-28.md#integration-results) for output comparisons, repeat measurements and test limitations.
+
+## Resolution in 0ed8e8289
+
+The RDNA 3.5 launch settings now live in `ggml/src/ggml-cuda/mmvq-config-rdna3-5.cuh`. Q8_0 columns 7 and 8 are in the main table so dense and expert lookups can both use them. The expert lookup still limits Q6_K to four columns. The new upstream `mmvq.cu` reads the table for host and device dispatch.
+
+In `mmq.cu`, the HIP MXFP4 tile override runs when no staged pipeline was selected. The incoming two-stage path requires Blackwell MMA. The RDNA 3.5 route reuse, packing, adaptive tile widths and skipped-route handling remain in place.
